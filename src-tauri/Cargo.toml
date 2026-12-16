@@ -28,6 +28,7 @@ tokio-postgres = "0.7"
 libloading = "0.8"
 dotenvy = "0.15.7"
 can_decode = "0.7.2"
+chrono = "0.4"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"

@@ -60,8 +60,9 @@ function emitTauriEvent(name: string, payload: unknown) {
 
 import GrafanaPage from '../routes/grafana/+page.svelte';
 import CanPage from '../routes/can/+page.svelte';
+import RidesPage from '../routes/rides/+page.svelte';
 import RootLayout from '../routes/+layout.svelte';
-import { canConnected, canConnectionInfo, dbStatus } from '$lib/stores';
+import { canConnected, canConnectionInfo, dbStatus, recordingStatus } from '$lib/stores';
 
 describe('Svelte component integration tests', () => {
   beforeEach(() => {
@@ -77,6 +78,15 @@ describe('Svelte component integration tests', () => {
       manual_disconnected: false,
     });
     dbStatus.set({ connected: false, message: 'Rozłączono' });
+    recordingStatus.set({
+      recording: false,
+      save_dir: 'C:\\Users\\Test\\Documents\\engine-diag',
+      current_file: null,
+      current_filename: null,
+      source: null,
+      sample_count: 0,
+      started_at_ms: null,
+    });
     pageStore.set({ url: new URL('http://localhost/') });
   });
 
@@ -351,6 +361,195 @@ describe('Svelte component integration tests', () => {
       await waitFor(() => {
         expect(cardByLabel('U_FC')?.classList.contains('disabled')).toBe(true);
         expect(screen.getByText('Rozłączono')).toBeTruthy();
+      });
+    });
+
+    it('toggles CSV recording on/off and updates save path via folder picker', async () => {
+      pageStore.set({ url: new URL('http://localhost/can') });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'get_can_status') return true;
+        if (cmd === 'get_db_status') return { connected: false, message: 'Rozłączono' };
+        if (cmd === 'get_recording_status') {
+          return {
+            recording: false,
+            save_dir: 'C:\\Users\\Test\\Documents\\engine-diag',
+            current_file: null,
+            current_filename: null,
+            source: null,
+            sample_count: 0,
+            started_at_ms: null,
+          };
+        }
+        if (cmd === 'start_recording') {
+          return {
+            recording: true,
+            save_dir: 'C:\\Users\\Test\\Documents\\engine-diag',
+            current_file: 'C:\\Users\\Test\\Documents\\engine-diag\\2026-12-15-v1.csv',
+            current_filename: '2026-12-15-v1.csv',
+            source: 'can',
+            sample_count: 10,
+            started_at_ms: Date.now(),
+          };
+        }
+        if (cmd === 'stop_recording') {
+          return {
+            recording: false,
+            save_dir: 'C:\\Users\\Test\\Documents\\engine-diag',
+            current_file: null,
+            current_filename: null,
+            source: null,
+            sample_count: 0,
+            started_at_ms: null,
+          };
+        }
+        if (cmd === 'pick_recording_dir') {
+          return {
+            recording: false,
+            save_dir: 'D:\\telemetry-logs',
+            current_file: null,
+            current_filename: null,
+            source: null,
+            sample_count: 0,
+            started_at_ms: null,
+          };
+        }
+        return null;
+      });
+
+      const { getByTestId } = render(RootLayout, { props: { children: emptyChildren } });
+
+      const toggle = getByTestId('csv-record-toggle');
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+      await fireEvent.click(toggle);
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('start_recording', { source: 'can' });
+        expect(toggle.getAttribute('aria-checked')).toBe('true');
+        expect(screen.getByText('2026-12-15-v1.csv')).toBeTruthy();
+      });
+
+      await fireEvent.click(toggle);
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('stop_recording');
+        expect(toggle.getAttribute('aria-checked')).toBe('false');
+      });
+
+      const pickBtn = screen.getByRole('button', { name: 'Zmień folder' });
+      await fireEvent.click(pickBtn);
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('pick_recording_dir');
+        expect(screen.getByText('D:\\telemetry-logs')).toBeTruthy();
+      });
+    });
+  });
+
+  describe('Rides history view (/rides/+page.svelte)', () => {
+    it('loads recent rides list and renders summary KPIs for selected ride', async () => {
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'list_rides') {
+          return [
+            {
+              filename: '2026-12-15-v2.csv',
+              file_path: 'C:\\Users\\Test\\Documents\\engine-diag\\2026-12-15-v2.csv',
+              source: 'can',
+              started_at_iso: '2026-12-15T14:30:00.000',
+              started_at_ms: 1797345000000,
+              duration_ms: 125000,
+              sample_count: 2500,
+              file_size_bytes: 245760,
+              max_power_fc: 620,
+              avg_power_fc: 410,
+              max_rpm: 3400,
+              max_speed: 44.5,
+              max_temp: 58.2,
+            },
+          ];
+        }
+        if (cmd === 'load_ride_data') {
+          return {
+            filename: '2026-12-15-v2.csv',
+            file_path: 'C:\\Users\\Test\\Documents\\engine-diag\\2026-12-15-v2.csv',
+            source: 'can',
+            stats: {
+              duration_ms: 125000,
+              total_samples: 2500,
+              returned_samples: 2,
+              avg_u_fc: 47.5,
+              max_u_fc: 49.0,
+              avg_i_fc: 8.6,
+              max_i_fc: 13.0,
+              avg_p_fc: 410,
+              max_p_fc: 620,
+              max_temp: 58.2,
+              avg_temp: 51.0,
+              max_rpm: 3400,
+              max_speed: 44.5,
+              avg_h2_flow: 7.4,
+              max_h2_flow: 11.2,
+              max_h2_total_volume: 140,
+              max_energy_wh: 55,
+            },
+            points: [
+              {
+                t_ms: 1797345000000,
+                t_iso: '2026-12-15T14:30:00.000',
+                u_fc: 49.0,
+                u_sc: 28.0,
+                u_mc: 30.0,
+                i_fc: 8.0,
+                i_sc: 2.0,
+                i_mc: 6.0,
+                p_fc: 392,
+                p_sc: 56,
+                p_mc: 180,
+                temperature: 50.0,
+                rpm: 2800,
+                speed: 35.0,
+                h2_flow: 7.0,
+                h2_total_volume: 100,
+                h2_lp_pressure: 1.5,
+                h2_hp_pressure: 280,
+                energy_wh: 40,
+              },
+              {
+                t_ms: 1797345125000,
+                t_iso: '2026-12-15T14:32:05.000',
+                u_fc: 46.0,
+                u_sc: 27.5,
+                u_mc: 29.5,
+                i_fc: 13.0,
+                i_sc: 3.0,
+                i_mc: 9.0,
+                p_fc: 620,
+                p_sc: 82.5,
+                p_mc: 265.5,
+                temperature: 58.2,
+                rpm: 3400,
+                speed: 44.5,
+                h2_flow: 11.2,
+                h2_total_volume: 140,
+                h2_lp_pressure: 1.48,
+                h2_hp_pressure: 275,
+                energy_wh: 55,
+              },
+            ],
+          };
+        }
+        return null;
+      });
+
+      render(RidesPage);
+
+      await waitFor(() => {
+        expect(screen.getByText('2026-12-15-v2.csv')).toBeTruthy();
+        expect(screen.getAllByText('02:05').length).toBeGreaterThanOrEqual(2);
+        expect(screen.getByText(/maks\. 44,5 km\/h/)).toBeTruthy();
+      });
+
+      expect(invokeMock).toHaveBeenCalledWith('list_rides');
+      expect(invokeMock).toHaveBeenCalledWith('load_ride_data', {
+        filePath: 'C:\\Users\\Test\\Documents\\engine-diag\\2026-12-15-v2.csv',
+        maxPoints: 2500,
       });
     });
   });

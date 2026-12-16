@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import type { EngineData, DbStatus, CanConnectionInfo } from './types';
+import type { EngineData, DbStatus, CanConnectionInfo, RecordingStatus } from './types';
 
 export function emptyEngineData(): EngineData {
   return {
@@ -32,4 +32,14 @@ export const lastCanFrameTime = writable<string>('---');
 export const dbStatus = writable<DbStatus>({
   connected: false,
   message: 'Inicjalizacja...'
+});
+
+export const recordingStatus = writable<RecordingStatus>({
+  recording: false,
+  save_dir: '',
+  current_file: null,
+  current_filename: null,
+  source: null,
+  sample_count: 0,
+  started_at_ms: null
 });

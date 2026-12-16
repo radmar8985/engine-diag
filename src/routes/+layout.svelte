@@ -3,20 +3,115 @@
   import { page } from '$app/stores';
   import { listen } from '@tauri-apps/api/event';
   import { invoke } from '@tauri-apps/api/core';
-  import { currentReadings, canConnected, canConnectionInfo, lastCanFrameTime, dbStatus, emptyEngineData } from '$lib/stores';
+  import { currentReadings, canConnected, canConnectionInfo, lastCanFrameTime, dbStatus, recordingStatus, emptyEngineData } from '$lib/stores';
   import { fmtVal, getStatus } from '$lib/chartUtils';
   import { checkForAppUpdate, type Update } from '$lib/updater';
   import UpdateBanner from '$lib/components/UpdateBanner.svelte';
-  import type { EngineData, CanReadData, CanConnectionInfo, DbStatus } from '$lib/types';
+  import type { EngineData, CanReadData, CanConnectionInfo, DbStatus, RecordingStatus } from '$lib/types';
 
   let { children } = $props();
   let availableUpdate = $state<Update | null>(null);
   let updateDismissed = $state(false);
 
   let isCanTab = $derived($page.url.pathname === '/can');
+  let isRidesTab = $derived($page.url.pathname === '/rides');
+  let isGrafanaTab = $derived(!isCanTab && !isRidesTab);
   let isCurrentSourceConnected = $derived(
     isCanTab ? $canConnected : $dbStatus.connected
   );
+
+  // CSV Recording UI state
+  let isTogglingRec = $state(false);
+  let isPickingDir = $state(false);
+  let isEditingDir = $state(false);
+  let dirInputValue = $state('');
+  let recFeedback = $state<{ type: 'ok' | 'err'; text: string } | null>(null);
+  let recElapsedSec = $state(0);
+
+  function showRecFeedback(type: 'ok' | 'err', text: string) {
+    recFeedback = { type, text };
+    setTimeout(() => {
+      if (recFeedback?.text === text) recFeedback = null;
+    }, 3500);
+  }
+
+  function formatElapsed(sec: number): string {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  async function handleToggleRecording() {
+    if (isTogglingRec) return;
+    isTogglingRec = true;
+    try {
+      if ($recordingStatus.recording) {
+        const prevFile = $recordingStatus.current_filename;
+        const st = await invoke<RecordingStatus>('stop_recording');
+        if (st) recordingStatus.set(st);
+        recElapsedSec = 0;
+        showRecFeedback('ok', prevFile ? `Zapisano: ${prevFile}` : 'Zatrzymano zapis CSV');
+      } else {
+        const source: 'can' | 'grafana' = isRidesTab
+          ? ($canConnected ? 'can' : 'grafana')
+          : (isCanTab ? 'can' : 'grafana');
+        const st = await invoke<RecordingStatus>('start_recording', { source });
+        if (st) recordingStatus.set(st);
+        recElapsedSec = 0;
+        showRecFeedback('ok', `Nagrywanie → ${st?.current_filename ?? 'CSV'}`);
+      }
+    } catch (err: any) {
+      showRecFeedback('err', typeof err === 'string' ? err : (err?.message || 'Błąd zapisu CSV'));
+    } finally {
+      isTogglingRec = false;
+    }
+  }
+
+  async function handlePickRecordingDir() {
+    if (isPickingDir || $recordingStatus.recording) return;
+    isPickingDir = true;
+    try {
+      const st = await invoke<RecordingStatus | null>('pick_recording_dir');
+      if (st) {
+        recordingStatus.set(st);
+        showRecFeedback('ok', 'Zmieniono folder zapisu');
+      }
+    } catch (err: any) {
+      showRecFeedback('err', typeof err === 'string' ? err : (err?.message || 'Błąd wyboru folderu'));
+    } finally {
+      isPickingDir = false;
+    }
+  }
+
+  function startEditDir() {
+    if ($recordingStatus.recording) return;
+    dirInputValue = $recordingStatus.save_dir;
+    isEditingDir = true;
+  }
+
+  async function saveEditedDir() {
+    const trimmed = dirInputValue.trim();
+    if (!trimmed) {
+      showRecFeedback('err', 'Ścieżka nie może być pusta');
+      return;
+    }
+    try {
+      const st = await invoke<RecordingStatus>('set_recording_dir', { path: trimmed });
+      if (st) recordingStatus.set(st);
+      isEditingDir = false;
+      showRecFeedback('ok', 'Zapisano ścieżkę');
+    } catch (err: any) {
+      showRecFeedback('err', typeof err === 'string' ? err : (err?.message || 'Nieprawidłowa ścieżka'));
+    }
+  }
+
+  async function handleOpenRecordingDir() {
+    try {
+      await invoke('open_recording_dir');
+    } catch (err: any) {
+      showRecFeedback('err', typeof err === 'string' ? err : (err?.message || 'Nie udało się otworzyć folderu'));
+    }
+  }
 
   const thresholds = {
     voltage: { min: 40, max: 52 },
@@ -113,6 +208,20 @@
       })
       .catch(() => {});
 
+    invoke<RecordingStatus>('get_recording_status')
+      .then((status) => {
+        if (status) recordingStatus.set(status);
+      })
+      .catch(() => {});
+
+    const elapsedTimer = setInterval(() => {
+      if ($recordingStatus.recording && $recordingStatus.started_at_ms) {
+        recElapsedSec = Math.max(0, Math.floor((Date.now() - $recordingStatus.started_at_ms) / 1000));
+      } else {
+        recElapsedSec = 0;
+      }
+    }, 1000);
+
     checkForAppUpdate()
       .then((upd) => {
         if (upd) {
@@ -156,8 +265,13 @@
       dbStatus.set(event.payload);
     });
 
-    const unlisteners = [unlistenPg, unlistenCan, unlistenDb, unlistenCanStatus, unlistenCanInfo];
+    const unlistenRec = listen<RecordingStatus>('recording-status', (event) => {
+      if (event.payload) recordingStatus.set(event.payload);
+    });
+
+    const unlisteners = [unlistenPg, unlistenCan, unlistenDb, unlistenCanStatus, unlistenCanInfo, unlistenRec];
     return () => {
+      clearInterval(elapsedTimer);
       unlisteners.forEach((p) => p.then((u) => u()));
     };
   });
@@ -168,14 +282,116 @@
     <h1 class="logo">Monitor magistrali CAN</h1>
 
     <div class="section">
-      <h2 class="section-title">Źródło danych</h2>
+      <h2 class="section-title">Widok / Źródło danych</h2>
       <div class="source-buttons">
-        <a href="/" class="source-btn {isCanTab || $page.url.pathname !== '/' && $page.url.pathname !== '/grafana' ? '' : 'active'}">
+        <a href="/" class="source-btn {isGrafanaTab ? 'active' : ''}">
           Grafana
         </a>
         <a href="/can" class="source-btn {isCanTab ? 'active' : ''}">
           CAN
         </a>
+        <a href="/rides" class="source-btn {isRidesTab ? 'active' : ''}">
+          Przejazdy (CSV)
+        </a>
+      </div>
+    </div>
+
+    <div class="section" data-testid="csv-recording-section">
+      <h2 class="section-title">Zapis do CSV</h2>
+      <div class="rec-box" class:is-recording={$recordingStatus.recording}>
+        <div class="rec-toggle-row">
+          <div class="rec-toggle-info">
+            <span class="rec-dot" class:active={$recordingStatus.recording}></span>
+            <span class="rec-label">
+              {$recordingStatus.recording ? 'Nagrywanie' : 'Zapis wyłączony'}
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={$recordingStatus.recording}
+            aria-label="Przełącz zapis danych do pliku CSV"
+            class="rec-switch"
+            class:on={$recordingStatus.recording}
+            disabled={isTogglingRec}
+            onclick={handleToggleRecording}
+            data-testid="csv-record-toggle"
+          >
+            <span class="rec-switch-thumb"></span>
+          </button>
+        </div>
+
+        {#if $recordingStatus.recording}
+          <div class="rec-live-meta">
+            <span class="rec-file-name" title={$recordingStatus.current_file ?? ''}>
+              {$recordingStatus.current_filename}
+            </span>
+            <span class="rec-live-stats">
+              {formatElapsed(recElapsedSec)} · {$recordingStatus.sample_count} próbek · {($recordingStatus.source ?? '').toUpperCase()}
+            </span>
+          </div>
+        {/if}
+
+        <div class="rec-path-block">
+          <span class="rec-path-label">Folder zapisu</span>
+          {#if isEditingDir}
+            <div class="rec-path-edit">
+              <input
+                type="text"
+                class="rec-path-input"
+                bind:value={dirInputValue}
+                placeholder="Ścieżka do folderu..."
+                aria-label="Ścieżka folderu zapisu CSV"
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') saveEditedDir();
+                  if (e.key === 'Escape') isEditingDir = false;
+                }}
+              />
+              <div class="rec-path-edit-btns">
+                <button type="button" class="rec-mini-btn primary" onclick={saveEditedDir}>Zapisz</button>
+                <button type="button" class="rec-mini-btn" onclick={() => (isEditingDir = false)}>Anuluj</button>
+              </div>
+            </div>
+          {:else}
+            <div class="rec-path-value" title={$recordingStatus.save_dir || 'Documents/engine-diag'}>
+              {$recordingStatus.save_dir || 'Documents/engine-diag'}
+            </div>
+            <div class="rec-path-actions">
+              <button
+                type="button"
+                class="rec-mini-btn"
+                disabled={isPickingDir || $recordingStatus.recording}
+                onclick={handlePickRecordingDir}
+                title="Wybierz folder w oknie systemowym"
+              >
+                {isPickingDir ? 'Wybieranie...' : 'Zmień folder'}
+              </button>
+              <button
+                type="button"
+                class="rec-mini-btn"
+                disabled={$recordingStatus.recording}
+                onclick={startEditDir}
+                title="Wpisz ścieżkę ręcznie"
+              >
+                Edytuj
+              </button>
+              <button
+                type="button"
+                class="rec-mini-btn"
+                onclick={handleOpenRecordingDir}
+                title="Otwórz folder w eksploratorze plików"
+              >
+                Otwórz
+              </button>
+            </div>
+          {/if}
+        </div>
+
+        {#if recFeedback}
+          <div class="rec-feedback {recFeedback.type === 'err' ? 'err' : 'ok'}">
+            {recFeedback.text}
+          </div>
+        {/if}
       </div>
     </div>
 
@@ -523,5 +739,233 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .rec-box {
+    background-color: #18181b;
+    border: 1px solid #27272a;
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.2s ease, background-color 0.2s ease;
+  }
+
+  .rec-box.is-recording {
+    border-color: rgba(239, 68, 68, 0.55);
+    background-color: rgba(239, 68, 68, 0.06);
+  }
+
+  .rec-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .rec-toggle-info {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .rec-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: #52525b;
+    flex-shrink: 0;
+  }
+
+  .rec-dot.active {
+    background-color: #ef4444;
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
+    animation: rec-pulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes rec-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  .rec-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: #e4e4e7;
+  }
+
+  .rec-switch {
+    position: relative;
+    width: 40px;
+    height: 22px;
+    border-radius: 9999px;
+    border: 1px solid #3f3f46;
+    background-color: #27272a;
+    cursor: pointer;
+    padding: 0;
+    transition: background-color 0.2s ease, border-color 0.2s ease;
+    flex-shrink: 0;
+  }
+
+  .rec-switch.on {
+    background-color: #ef4444;
+    border-color: #f87171;
+  }
+
+  .rec-switch:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .rec-switch-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background-color: #ffffff;
+    transition: transform 0.2s ease;
+  }
+
+  .rec-switch.on .rec-switch-thumb {
+    transform: translateX(18px);
+  }
+
+  .rec-live-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background-color: rgba(9, 9, 11, 0.65);
+    border: 1px solid rgba(239, 68, 68, 0.25);
+  }
+
+  .rec-file-name {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #fca5a5;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rec-live-stats {
+    font-size: 0.7rem;
+    color: #a1a1aa;
+  }
+
+  .rec-path-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 4px;
+    border-top: 1px solid #27272a;
+  }
+
+  .rec-path-label {
+    font-size: 0.68rem;
+    color: #71717a;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .rec-path-value {
+    font-size: 0.72rem;
+    color: #d4d4d8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background-color: #09090b;
+    border: 1px solid #27272a;
+    border-radius: 5px;
+    padding: 4px 6px;
+  }
+
+  .rec-path-actions {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .rec-path-edit {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .rec-path-input {
+    width: 100%;
+    box-sizing: border-box;
+    background-color: #09090b;
+    border: 1px solid #3b82f6;
+    border-radius: 5px;
+    padding: 5px 7px;
+    color: #f4f4f5;
+    font-size: 0.72rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    outline: none;
+  }
+
+  .rec-path-edit-btns {
+    display: flex;
+    gap: 4px;
+  }
+
+  .rec-mini-btn {
+    flex: 1;
+    padding: 4px 6px;
+    border-radius: 5px;
+    border: 1px solid #3f3f46;
+    background-color: #27272a;
+    color: #d4d4d8;
+    font-size: 0.68rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+
+  .rec-mini-btn:hover:not(:disabled) {
+    background-color: #3f3f46;
+    color: #ffffff;
+  }
+
+  .rec-mini-btn.primary {
+    background-color: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+  }
+
+  .rec-mini-btn.primary:hover:not(:disabled) {
+    background-color: #3b82f6;
+  }
+
+  .rec-mini-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .rec-feedback {
+    font-size: 0.7rem;
+    padding: 4px 6px;
+    border-radius: 5px;
+    word-break: break-word;
+  }
+
+  .rec-feedback.ok {
+    background-color: rgba(34, 197, 94, 0.12);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.25);
+  }
+
+  .rec-feedback.err {
+    background-color: rgba(239, 68, 68, 0.12);
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.25);
   }
 </style>

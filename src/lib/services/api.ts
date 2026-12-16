@@ -6,6 +6,9 @@ import type {
   FccuCommandType,
   FccuSettings,
   LightingState,
+  RecordingStatus,
+  RideSummary,
+  RideData,
 } from '$lib/types';
 
 /**
@@ -70,6 +73,80 @@ export async function subscribeCanData(
   callback: (data: CanReadData) => void
 ): Promise<UnlistenFn> {
   return await listen<CanReadData>('can-data-update', (event) => {
+    callback(event.payload);
+  });
+}
+
+/**
+ * Fetches current CSV recording status and save directory from Tauri backend.
+ */
+export async function getRecordingStatus(): Promise<RecordingStatus> {
+  return await invoke<RecordingStatus>('get_recording_status');
+}
+
+/**
+ * Starts CSV telemetry recording for the given source ('can' | 'grafana').
+ */
+export async function startRecording(source: 'can' | 'grafana'): Promise<RecordingStatus> {
+  return await invoke<RecordingStatus>('start_recording', { source });
+}
+
+/**
+ * Stops active CSV telemetry recording and flushes the file to disk.
+ */
+export async function stopRecording(): Promise<RecordingStatus> {
+  return await invoke<RecordingStatus>('stop_recording');
+}
+
+/**
+ * Sets the directory where CSV telemetry recordings are saved and loaded from.
+ */
+export async function setRecordingDir(path: string): Promise<RecordingStatus> {
+  return await invoke<RecordingStatus>('set_recording_dir', { path });
+}
+
+/**
+ * Opens a native OS folder picker to select the CSV save directory.
+ */
+export async function pickRecordingDir(): Promise<RecordingStatus | null> {
+  return await invoke<RecordingStatus | null>('pick_recording_dir');
+}
+
+/**
+ * Opens the current CSV save directory in the OS file explorer.
+ */
+export async function openRecordingDir(): Promise<void> {
+  await invoke<void>('open_recording_dir');
+}
+
+/**
+ * Lists all recorded CSV rides in the configured save directory.
+ */
+export async function listRides(): Promise<RideSummary[]> {
+  return await invoke<RideSummary[]>('list_rides');
+}
+
+/**
+ * Loads telemetry points and summary statistics for a single CSV ride.
+ */
+export async function loadRideData(filePath: string, maxPoints = 2500): Promise<RideData> {
+  return await invoke<RideData>('load_ride_data', { filePath, maxPoints });
+}
+
+/**
+ * Deletes a recorded CSV ride file from the configured save directory.
+ */
+export async function deleteRide(filePath: string): Promise<void> {
+  await invoke<void>('delete_ride', { filePath });
+}
+
+/**
+ * Subscribes to CSV recording status updates from Tauri backend.
+ */
+export async function subscribeRecordingStatus(
+  callback: (status: RecordingStatus) => void
+): Promise<UnlistenFn> {
+  return await listen<RecordingStatus>('recording-status', (event) => {
     callback(event.payload);
   });
 }

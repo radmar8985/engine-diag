@@ -1,6 +1,11 @@
 pub mod pcan;
+pub mod recorder;
 
 use pcan::{is_status_hardware_ok, PcanDriver, PCAN_BAUD_500K};
+use recorder::{
+    load_ride_from_path, pick_folder_native, resolve_default_save_dir, RecorderState,
+    RecordingStatus, RideData, RideSummary,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -359,6 +364,7 @@ fn start_pg_stream(
     mut config_rx: tokio::sync::watch::Receiver<DbConfig>,
     status_arc: Arc<RwLock<DbStatus>>,
     manual_disconnected: Arc<AtomicBool>,
+    recorder: RecorderState,
 ) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -467,6 +473,9 @@ fn start_pg_stream(
                                     rpm: get_f64("rpm"),
                                 };
 
+                                if let Some(rec_status) = recorder.record_grafana_sample(&data) {
+                                    let _ = app_handle.emit("recording-status", rec_status);
+                                }
                                 let _ = app_handle.emit("engine-data-update", data);
                             }
                             Ok(None) => {}
@@ -813,6 +822,7 @@ fn start_can_stream(
     app_handle: AppHandle,
     pcan_holder: PcanHolder,
     manual_disconnected: Arc<AtomicBool>,
+    recorder: RecorderState,
 ) {
     tauri::async_runtime::spawn(async move {
         println!("[CAN] Pętla obsługi magistrali CAN uruchomiona (ciągłe nasłuchiwanie / auto-reconnect)");
@@ -909,6 +919,9 @@ fn start_can_stream(
                 tokio::time::sleep(Duration::from_millis(500)).await;
             } else {
                 if last_emit.elapsed() >= Duration::from_millis(EMIT_INTERVAL_MS) {
+                    if let Some(rec_status) = recorder.record_can_sample(&accumulated) {
+                        let _ = app_handle.emit("recording-status", rec_status);
+                    }
                     let _ = app_handle.emit("can-data-update", accumulated.clone());
                     accumulated.h2_flow_samples.clear();
                     last_emit = Instant::now();
@@ -1344,6 +1357,119 @@ async fn reconnect_db(state: State<'_, DbConfigState>) -> Result<String, String>
     Ok("Trwa ponowne łączenie z bazą...".to_string())
 }
 
+// ── CSV telemetry recording & ride history commands ──
+
+#[tauri::command]
+fn get_recording_status(recorder: State<'_, RecorderState>) -> RecordingStatus {
+    recorder.status()
+}
+
+#[tauri::command]
+fn start_recording<R: Runtime>(
+    source: String,
+    app_handle: AppHandle<R>,
+    recorder: State<'_, RecorderState>,
+) -> Result<RecordingStatus, String> {
+    let status = recorder.start_recording(&source)?;
+    let _ = app_handle.emit("recording-status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+fn stop_recording<R: Runtime>(
+    app_handle: AppHandle<R>,
+    recorder: State<'_, RecorderState>,
+) -> Result<RecordingStatus, String> {
+    let status = recorder.stop_recording()?;
+    let _ = app_handle.emit("recording-status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+fn set_recording_dir<R: Runtime>(
+    path: String,
+    app_handle: AppHandle<R>,
+    recorder: State<'_, RecorderState>,
+) -> Result<RecordingStatus, String> {
+    let status = recorder.set_save_dir(path)?;
+    let _ = app_handle.emit("recording-status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn pick_recording_dir<R: Runtime>(
+    app_handle: AppHandle<R>,
+    recorder: State<'_, RecorderState>,
+) -> Result<Option<RecordingStatus>, String> {
+    let initial = recorder.save_dir_path();
+    let picked = tokio::task::spawn_blocking(move || pick_folder_native(Some(&initial)))
+        .await
+        .map_err(|e| format!("Błąd wątku wyboru folderu: {}", e))??;
+
+    match picked {
+        Some(dir) => {
+            let status = recorder.set_save_dir(dir)?;
+            let _ = app_handle.emit("recording-status", status.clone());
+            Ok(Some(status))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+fn open_recording_dir(recorder: State<'_, RecorderState>) -> Result<(), String> {
+    let dir = recorder.save_dir_path();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Nie udało się utworzyć folderu '{}': {}", dir.display(), e))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_rides(recorder: State<'_, RecorderState>) -> Result<Vec<RideSummary>, String> {
+    let rec = recorder.inner().clone();
+    tokio::task::spawn_blocking(move || rec.list_rides())
+        .await
+        .map_err(|e| format!("Błąd odczytu listy przejazdów: {}", e))?
+}
+
+#[tauri::command]
+async fn load_ride_data(
+    file_path: String,
+    max_points: Option<usize>,
+) -> Result<RideData, String> {
+    let limit = max_points.unwrap_or(2500);
+    tokio::task::spawn_blocking(move || load_ride_from_path(std::path::Path::new(&file_path), limit))
+        .await
+        .map_err(|e| format!("Błąd odczytu pliku przejazdu: {}", e))?
+}
+
+#[tauri::command]
+fn delete_ride(file_path: String, recorder: State<'_, RecorderState>) -> Result<(), String> {
+    recorder.delete_ride(&file_path)
+}
+
 /// Registers all application Tauri IPC command handlers onto any runtime builder (Wry or MockRuntime).
 pub fn register_app_handlers<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
@@ -1360,6 +1486,15 @@ pub fn register_app_handlers<R: Runtime>(builder: tauri::Builder<R>) -> tauri::B
         get_can_connection_info,
         disconnect_pcan,
         reconnect_pcan,
+        get_recording_status,
+        start_recording,
+        stop_recording,
+        set_recording_dir,
+        pick_recording_dir,
+        open_recording_dir,
+        list_rides,
+        load_ride_data,
+        delete_ride,
     ])
 }
 
@@ -1391,11 +1526,21 @@ pub fn run() {
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
 
+            let default_rec_dir = resolve_default_save_dir(app.path().document_dir().ok());
+            let rec_cfg_path = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .map(|d| d.join("recorder_config.json"));
+            let recorder_state = RecorderState::new(default_rec_dir, rec_cfg_path);
+            app.manage(recorder_state.clone());
+
             start_pg_stream(
                 app.handle().clone(),
                 config_rx,
                 db_status,
                 db_manual_disconnected,
+                recorder_state.clone(),
             );
 
             // Try to initialize PCAN-USB adapter (auto-detect free channel or read PCAN_CHANNEL env var)
@@ -1424,7 +1569,12 @@ pub fn run() {
             ));
 
             // Start CAN receive stream
-            start_can_stream(app.handle().clone(), pcan_holder, can_manual_disconnected);
+            start_can_stream(
+                app.handle().clone(),
+                pcan_holder,
+                can_manual_disconnected,
+                recorder_state,
+            );
 
             Ok(())
         })

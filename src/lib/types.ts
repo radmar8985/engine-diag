@@ -245,3 +245,94 @@ export interface CanConnectionInfo {
   baudrate_label: string;
   manual_disconnected: boolean;
 }
+
+/**
+ * Live CSV telemetry recording state from Tauri backend
+ */
+export interface RecordingStatus {
+  recording: boolean;
+  save_dir: string;
+  current_file: string | null;
+  current_filename: string | null;
+  source: string | null;
+  sample_count: number;
+  started_at_ms: number | null;
+}
+
+/**
+ * Metadata summary for a recorded CSV ride file
+ */
+export interface RideSummary {
+  filename: string;
+  file_path: string;
+  source: string;
+  started_at_iso: string;
+  started_at_ms: number;
+  duration_ms: number;
+  sample_count: number;
+  file_size_bytes: number;
+  max_power_fc: number;
+  avg_power_fc: number;
+  max_rpm: number;
+  max_speed: number;
+  max_temp: number;
+}
+
+/**
+ * Single telemetry sample loaded from a recorded CSV ride
+ */
+export interface RidePoint {
+  t_ms: number;
+  t_iso: string;
+  u_fc: number;
+  u_sc: number;
+  u_mc: number;
+  i_fc: number;
+  i_sc: number;
+  i_mc: number;
+  p_fc: number;
+  p_sc: number;
+  p_mc: number;
+  temperature: number;
+  rpm: number;
+  speed: number;
+  h2_flow: number;
+  h2_total_volume: number;
+  h2_lp_pressure: number;
+  h2_hp_pressure: number;
+  energy_wh: number;
+}
+
+/**
+ * Aggregate statistics computed across all rows of a recorded CSV ride
+ */
+export interface RideStats {
+  duration_ms: number;
+  total_samples: number;
+  returned_samples: number;
+  avg_u_fc: number;
+  max_u_fc: number;
+  avg_i_fc: number;
+  max_i_fc: number;
+  avg_p_fc: number;
+  max_p_fc: number;
+  max_temp: number;
+  avg_temp: number;
+  max_rpm: number;
+  max_speed: number;
+  avg_h2_flow: number;
+  max_h2_flow: number;
+  max_h2_total_volume: number;
+  max_energy_wh: number;
+}
+
+/**
+ * Full loaded ride payload for charts and inspection
+ */
+export interface RideData {
+  filename: string;
+  file_path: string;
+  source: string;
+  stats: RideStats;
+  points: RidePoint[];
+}
