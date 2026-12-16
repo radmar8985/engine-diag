@@ -50,7 +50,7 @@
         const st = await invoke<RecordingStatus>('stop_recording');
         if (st) recordingStatus.set(st);
         recElapsedSec = 0;
-        showRecFeedback('ok', prevFile ? `Zapisano: ${prevFile}` : 'Zatrzymano zapis CSV');
+        showRecFeedback('ok', prevFile ? `Zapisano z bufora: ${prevFile}` : 'Zapisano bufor do CSV');
       } else {
         const source: 'can' | 'grafana' = isRidesTab
           ? ($canConnected ? 'can' : 'grafana')
@@ -58,7 +58,7 @@
         const st = await invoke<RecordingStatus>('start_recording', { source });
         if (st) recordingStatus.set(st);
         recElapsedSec = 0;
-        showRecFeedback('ok', `Nagrywanie → ${st?.current_filename ?? 'CSV'}`);
+        showRecFeedback('ok', `Buforowanie → ${st?.current_filename ?? 'CSV'}`);
       }
     } catch (err: any) {
       showRecFeedback('err', typeof err === 'string' ? err : (err?.message || 'Błąd zapisu CSV'));
@@ -303,7 +303,7 @@
           <div class="rec-toggle-info">
             <span class="rec-dot" class:active={$recordingStatus.recording}></span>
             <span class="rec-label">
-              {$recordingStatus.recording ? 'Nagrywanie' : 'Zapis wyłączony'}
+              {$recordingStatus.recording ? 'Buforowanie (RAM)' : 'Zapis wyłączony'}
             </span>
           </div>
           <button
@@ -327,7 +327,7 @@
               {$recordingStatus.current_filename}
             </span>
             <span class="rec-live-stats">
-              {formatElapsed(recElapsedSec)} · {$recordingStatus.sample_count} próbek · {($recordingStatus.source ?? '').toUpperCase()}
+              {formatElapsed(recElapsedSec)} · w buforze: {$recordingStatus.sample_count} · {($recordingStatus.source ?? '').toUpperCase()}
             </span>
           </div>
         {/if}

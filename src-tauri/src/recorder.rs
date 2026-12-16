@@ -95,19 +95,115 @@ struct RecorderConfig {
     save_dir: String,
 }
 
+struct BufferedSample {
+    t_ms: u64,
+    t_iso: String,
+    u_fc: f64,
+    u_sc: f64,
+    u_mc: f64,
+    i_fc: f64,
+    i_sc: f64,
+    i_mc: f64,
+    p_fc: f64,
+    p_sc: f64,
+    p_mc: f64,
+    temperature: f64,
+    rpm: f64,
+    speed: f64,
+    h2_flow: f64,
+    h2_total_volume: f64,
+    h2_lp_pressure: f64,
+    h2_hp_pressure: f64,
+    energy_wh: f64,
+}
+
 struct ActiveSession {
-    writer: BufWriter<File>,
+    save_dir: PathBuf,
     file_path: PathBuf,
     filename: String,
     source: String,
-    sample_count: u64,
     started_at_ms: u64,
+    buffer: Vec<BufferedSample>,
+}
+
+impl ActiveSession {
+    fn flush_to_disk(&self) -> Result<PathBuf, String> {
+        fs::create_dir_all(&self.save_dir).map_err(|e| {
+            format!(
+                "Nie udało się utworzyć folderu '{}': {}",
+                self.save_dir.display(),
+                e
+            )
+        })?;
+
+        let final_path = if self.file_path.exists() {
+            let date_str = Local::now().format("%Y-%m-%d").to_string();
+            next_versioned_csv_path(&self.save_dir, &date_str)
+        } else {
+            self.file_path.clone()
+        };
+
+        let file = File::create(&final_path).map_err(|e| {
+            format!(
+                "Nie udało się utworzyć pliku '{}': {}",
+                final_path.display(),
+                e
+            )
+        })?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        writeln!(writer, "{}", CSV_HEADER)
+            .map_err(|e| format!("Błąd zapisu nagłówka CSV: {}", e))?;
+
+        for s in &self.buffer {
+            writeln!(
+                writer,
+                "{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.2},{:.2},{:.4},{:.4},{:.3},{:.3},{:.4}",
+                s.t_ms,
+                s.t_iso,
+                self.source,
+                s.u_fc,
+                s.u_sc,
+                s.u_mc,
+                s.i_fc,
+                s.i_sc,
+                s.i_mc,
+                s.p_fc,
+                s.p_sc,
+                s.p_mc,
+                s.temperature,
+                s.rpm,
+                s.speed,
+                s.h2_flow,
+                s.h2_total_volume,
+                s.h2_lp_pressure,
+                s.h2_hp_pressure,
+                s.energy_wh
+            )
+            .map_err(|e| format!("Błąd zapisu wiersza CSV: {}", e))?;
+        }
+
+        writer
+            .flush()
+            .map_err(|e| format!("Błąd zapisu końcowego pliku CSV: {}", e))?;
+
+        Ok(final_path)
+    }
 }
 
 struct RecorderInner {
     save_dir: PathBuf,
     config_path: Option<PathBuf>,
     session: Option<ActiveSession>,
+}
+
+impl Drop for RecorderInner {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            if !session.buffer.is_empty() {
+                let _ = session.flush_to_disk();
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -220,7 +316,7 @@ impl RecorderState {
                 current_file: Some(s.file_path.to_string_lossy().to_string()),
                 current_filename: Some(s.filename.clone()),
                 source: Some(s.source.clone()),
-                sample_count: s.sample_count,
+                sample_count: s.buffer.len() as u64,
                 started_at_ms: Some(s.started_at_ms),
             },
             None => RecordingStatus {
@@ -284,42 +380,38 @@ impl RecorderState {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("{}-v1.csv", date_str));
 
-        let file = File::create(&file_path)
-            .map_err(|e| format!("Nie udało się utworzyć pliku '{}': {}", file_path.display(), e))?;
-        let mut writer = BufWriter::new(file);
-        writeln!(writer, "{}", CSV_HEADER)
-            .map_err(|e| format!("Błąd zapisu nagłówka CSV: {}", e))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Błąd opróżniania bufora CSV: {}", e))?;
-
         let (started_at_ms, _) = current_timestamp_ms_and_iso();
 
         guard.session = Some(ActiveSession {
-            writer,
+            save_dir: guard.save_dir.clone(),
             file_path,
             filename,
             source: normalized_source,
-            sample_count: 0,
             started_at_ms,
+            buffer: Vec::with_capacity(4096),
         });
 
         Ok(Self::build_status(&guard))
     }
 
+    /// Stops recording and writes all buffered samples from RAM to the target `.csv` file in one batch.
     pub fn stop_recording(&self) -> Result<RecordingStatus, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut session) = guard.session.take() {
-            session
-                .writer
-                .flush()
-                .map_err(|e| format!("Błąd zapisu końcowego pliku CSV: {}", e))?;
+        let (session_opt, stopped_status) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let session = guard.session.take();
+            let status = Self::build_status(&guard);
+            (session, status)
+        };
+
+        if let Some(session) = session_opt {
+            session.flush_to_disk()?;
         }
-        Ok(Self::build_status(&guard))
+
+        Ok(stopped_status)
     }
 
-    /// Writes a CAN telemetry snapshot if recording is active for `"can"`.
-    /// Returns `Some(status)` periodically (or on first sample) so the caller can emit UI updates.
+    /// Appends a CAN telemetry snapshot into the in-memory buffer if recording is active for `"can"`.
+    /// No disk I/O occurs here; data is written to `.csv` when `stop_recording` is called.
     pub fn record_can_sample(&self, data: &CanReadData) -> Option<RecordingStatus> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let session = guard.session.as_mut()?;
@@ -336,42 +428,37 @@ impl RecorderState {
             data.h2_high_pressure
         };
 
-        let line = format!(
-            "{},{},can,{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.2},{:.2},{:.4},{:.4},{:.3},{:.3},{:.4}",
+        session.buffer.push(BufferedSample {
             t_ms,
             t_iso,
-            data.fc_output_voltage,
-            data.sc_voltage,
-            data.mc_supply_voltage,
-            data.fc_output_current,
-            data.sc_current,
-            data.mc_supply_current,
-            data.fc_w,
+            u_fc: data.fc_output_voltage,
+            u_sc: data.sc_voltage,
+            u_mc: data.mc_supply_voltage,
+            i_fc: data.fc_output_current,
+            i_sc: data.sc_current,
+            i_mc: data.mc_supply_current,
+            p_fc: data.fc_w,
             p_sc,
             p_mc,
-            data.fc_temp,
-            data.rpm,
-            data.speed,
-            data.h2_flow,
-            data.h2_total_volume,
-            data.h2_lp_pressure,
-            h2_hp,
-            data.energy_wh
-        );
+            temperature: data.fc_temp,
+            rpm: data.rpm,
+            speed: data.speed,
+            h2_flow: data.h2_flow,
+            h2_total_volume: data.h2_total_volume,
+            h2_lp_pressure: data.h2_lp_pressure,
+            h2_hp_pressure: h2_hp,
+            energy_wh: data.energy_wh,
+        });
 
-        if writeln!(session.writer, "{}", line).is_ok() {
-            session.sample_count += 1;
-            if session.sample_count % 25 == 0 {
-                let _ = session.writer.flush();
-            }
-            if session.sample_count == 1 || session.sample_count % 20 == 0 {
-                return Some(Self::build_status(&guard));
-            }
+        let count = session.buffer.len();
+        if count == 1 || count % 20 == 0 {
+            return Some(Self::build_status(&guard));
         }
         None
     }
 
-    /// Writes a Grafana (PostgreSQL) telemetry snapshot if recording is active for `"grafana"`.
+    /// Appends a Grafana (PostgreSQL) telemetry snapshot into the in-memory buffer if recording is active for `"grafana"`.
+    /// No disk I/O occurs here; data is written to `.csv` when `stop_recording` is called.
     pub fn record_grafana_sample(&self, data: &EngineData) -> Option<RecordingStatus> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let session = guard.session.as_mut()?;
@@ -380,29 +467,29 @@ impl RecorderState {
         }
 
         let (t_ms, t_iso) = current_timestamp_ms_and_iso();
-        let line = format!(
-            "{},{},grafana,{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.2},0.00,0.0000,0.0000,0.000,0.000,0.0000",
+        session.buffer.push(BufferedSample {
             t_ms,
             t_iso,
-            data.voltage1,
-            data.voltage2,
-            data.voltage3,
-            data.current1,
-            data.current2,
-            data.current3,
-            data.power1,
-            data.power2,
-            data.power3,
-            data.temperature,
-            data.rpm
-        );
+            u_fc: data.voltage1,
+            u_sc: data.voltage2,
+            u_mc: data.voltage3,
+            i_fc: data.current1,
+            i_sc: data.current2,
+            i_mc: data.current3,
+            p_fc: data.power1,
+            p_sc: data.power2,
+            p_mc: data.power3,
+            temperature: data.temperature,
+            rpm: data.rpm,
+            speed: 0.0,
+            h2_flow: 0.0,
+            h2_total_volume: 0.0,
+            h2_lp_pressure: 0.0,
+            h2_hp_pressure: 0.0,
+            energy_wh: 0.0,
+        });
 
-        if writeln!(session.writer, "{}", line).is_ok() {
-            session.sample_count += 1;
-            let _ = session.writer.flush();
-            return Some(Self::build_status(&guard));
-        }
-        None
+        Some(Self::build_status(&guard))
     }
 
     pub fn save_dir_path(&self) -> PathBuf {
@@ -884,8 +971,19 @@ mod tests {
         let pg_data = EngineData::default();
         assert!(recorder.record_grafana_sample(&pg_data).is_none());
 
+        // While recording is active, samples stay in the RAM buffer (no file written to disk yet)
+        assert!(
+            !Path::new(&csv_file).exists(),
+            "CSV file should not be written to disk until recording stops"
+        );
+        assert_eq!(recorder.status().sample_count, 2);
+
         let stopped = recorder.stop_recording().unwrap();
         assert!(!stopped.recording);
+        assert!(
+            Path::new(&csv_file).exists(),
+            "CSV file should be flushed from buffer to disk on stop"
+        );
 
         let rides = recorder.list_rides().unwrap();
         assert_eq!(rides.len(), 1);

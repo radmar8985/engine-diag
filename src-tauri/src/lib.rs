@@ -1376,11 +1376,14 @@ fn start_recording<R: Runtime>(
 }
 
 #[tauri::command]
-fn stop_recording<R: Runtime>(
+async fn stop_recording<R: Runtime>(
     app_handle: AppHandle<R>,
     recorder: State<'_, RecorderState>,
 ) -> Result<RecordingStatus, String> {
-    let status = recorder.stop_recording()?;
+    let rec = recorder.inner().clone();
+    let status = tokio::task::spawn_blocking(move || rec.stop_recording())
+        .await
+        .map_err(|e| format!("Błąd zapisu bufora CSV: {}", e))??;
     let _ = app_handle.emit("recording-status", status.clone());
     Ok(status)
 }
