@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { get } from 'svelte/store';
   import { page } from '$app/stores';
   import { listen } from '@tauri-apps/api/event';
   import { invoke } from '@tauri-apps/api/core';
@@ -27,6 +28,43 @@
   let dirInputValue = $state('');
   let recFeedback = $state<{ type: 'ok' | 'err'; text: string } | null>(null);
   let recElapsedSec = $state(0);
+  let recSampleCount = $state(0);
+  let recPollTimer: ReturnType<typeof setInterval> | null = null;
+  let recPollInFlight = false;
+
+  function stopRecTimer() {
+    if (recPollTimer !== null) {
+      clearInterval(recPollTimer);
+      recPollTimer = null;
+    }
+    recPollInFlight = false;
+  }
+
+  function startRecTimer(startedAtMs: number | null) {
+    stopRecTimer();
+    const origin = startedAtMs ?? Date.now();
+    recElapsedSec = Math.max(0, Math.floor((Date.now() - origin) / 1000));
+    recPollTimer = setInterval(() => {
+      const current = get(recordingStatus);
+      if (!current.recording) {
+        stopRecTimer();
+        recElapsedSec = 0;
+        return;
+      }
+      recElapsedSec = Math.max(0, Math.floor((Date.now() - (current.started_at_ms ?? origin)) / 1000));
+      if (!recPollInFlight) {
+        recPollInFlight = true;
+        invoke<number>('get_recording_sample_count')
+          .then((count) => {
+            if (typeof count === 'number') recSampleCount = count;
+          })
+          .catch(() => {})
+          .finally(() => {
+            recPollInFlight = false;
+          });
+      }
+    }, 1000);
+  }
 
   function showRecFeedback(type: 'ok' | 'err', text: string) {
     recFeedback = { type, text };
@@ -45,19 +83,25 @@
     if (isTogglingRec) return;
     isTogglingRec = true;
     try {
-      if ($recordingStatus.recording) {
-        const prevFile = $recordingStatus.current_filename;
+      const current = get(recordingStatus);
+      if (current.recording) {
+        const prevFile = current.current_filename;
+        stopRecTimer();
         const st = await invoke<RecordingStatus>('stop_recording');
         if (st) recordingStatus.set(st);
         recElapsedSec = 0;
+        recSampleCount = 0;
         showRecFeedback('ok', prevFile ? `Zapisano z bufora: ${prevFile}` : 'Zapisano bufor do CSV');
       } else {
         const source: 'can' | 'grafana' = isRidesTab
-          ? ($canConnected ? 'can' : 'grafana')
+          ? (get(canConnected) ? 'can' : 'grafana')
           : (isCanTab ? 'can' : 'grafana');
         const st = await invoke<RecordingStatus>('start_recording', { source });
-        if (st) recordingStatus.set(st);
-        recElapsedSec = 0;
+        if (st) {
+          recordingStatus.set(st);
+          recSampleCount = st.sample_count ?? 0;
+          if (st.recording) startRecTimer(st.started_at_ms);
+        }
         showRecFeedback('ok', `Buforowanie → ${st?.current_filename ?? 'CSV'}`);
       }
     } catch (err: any) {
@@ -68,7 +112,7 @@
   }
 
   async function handlePickRecordingDir() {
-    if (isPickingDir || $recordingStatus.recording) return;
+    if (isPickingDir || get(recordingStatus).recording) return;
     isPickingDir = true;
     try {
       const st = await invoke<RecordingStatus | null>('pick_recording_dir');
@@ -84,8 +128,9 @@
   }
 
   function startEditDir() {
-    if ($recordingStatus.recording) return;
-    dirInputValue = $recordingStatus.save_dir;
+    const current = get(recordingStatus);
+    if (current.recording) return;
+    dirInputValue = current.save_dir;
     isEditingDir = true;
   }
 
@@ -210,17 +255,13 @@
 
     invoke<RecordingStatus>('get_recording_status')
       .then((status) => {
-        if (status) recordingStatus.set(status);
+        if (status) {
+          recordingStatus.set(status);
+          recSampleCount = status.sample_count ?? 0;
+          if (status.recording) startRecTimer(status.started_at_ms);
+        }
       })
       .catch(() => {});
-
-    const elapsedTimer = setInterval(() => {
-      if ($recordingStatus.recording && $recordingStatus.started_at_ms) {
-        recElapsedSec = Math.max(0, Math.floor((Date.now() - $recordingStatus.started_at_ms) / 1000));
-      } else {
-        recElapsedSec = 0;
-      }
-    }, 1000);
 
     checkForAppUpdate()
       .then((upd) => {
@@ -239,10 +280,17 @@
       }
     });
 
+    let lastSidebarCanUpdateMs = 0;
+    const SIDEBAR_CAN_THROTTLE_MS = 100;
+
     const unlistenCan = listen<CanReadData>('can-data-update', (event) => {
-      if (!$canConnected) return;
+      if (!get(canConnected)) return;
+      const now = Date.now();
+      if (now - lastSidebarCanUpdateMs < SIDEBAR_CAN_THROTTLE_MS) return;
+      lastSidebarCanUpdateMs = now;
+
       const d = event.payload;
-      lastCanFrameTime.set(new Date().toLocaleTimeString());
+      lastCanFrameTime.set(new Date(now).toLocaleTimeString());
 
       if (isCanTab) {
         currentReadings.set({
@@ -265,13 +313,9 @@
       dbStatus.set(event.payload);
     });
 
-    const unlistenRec = listen<RecordingStatus>('recording-status', (event) => {
-      if (event.payload) recordingStatus.set(event.payload);
-    });
-
-    const unlisteners = [unlistenPg, unlistenCan, unlistenDb, unlistenCanStatus, unlistenCanInfo, unlistenRec];
+    const unlisteners = [unlistenPg, unlistenCan, unlistenDb, unlistenCanStatus, unlistenCanInfo];
     return () => {
-      clearInterval(elapsedTimer);
+      stopRecTimer();
       unlisteners.forEach((p) => p.then((u) => u()));
     };
   });
@@ -327,7 +371,7 @@
               {$recordingStatus.current_filename}
             </span>
             <span class="rec-live-stats">
-              {formatElapsed(recElapsedSec)} · w buforze: {$recordingStatus.sample_count} · {($recordingStatus.source ?? '').toUpperCase()}
+              {formatElapsed(recElapsedSec)} · w buforze: {recSampleCount} · {($recordingStatus.source ?? '').toUpperCase()}
             </span>
           </div>
         {/if}
@@ -780,13 +824,7 @@
 
   .rec-dot.active {
     background-color: #ef4444;
-    box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
-    animation: rec-pulse 1.2s ease-in-out infinite;
-  }
-
-  @keyframes rec-pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.35; }
+    box-shadow: 0 0 6px rgba(239, 68, 68, 0.75);
   }
 
   .rec-label {

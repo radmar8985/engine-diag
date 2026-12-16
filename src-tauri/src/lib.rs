@@ -473,9 +473,7 @@ fn start_pg_stream(
                                     rpm: get_f64("rpm"),
                                 };
 
-                                if let Some(rec_status) = recorder.record_grafana_sample(&data) {
-                                    let _ = app_handle.emit("recording-status", rec_status);
-                                }
+                                recorder.record_grafana_sample(&data);
                                 let _ = app_handle.emit("engine-data-update", data);
                             }
                             Ok(None) => {}
@@ -919,9 +917,7 @@ fn start_can_stream(
                 tokio::time::sleep(Duration::from_millis(500)).await;
             } else {
                 if last_emit.elapsed() >= Duration::from_millis(EMIT_INTERVAL_MS) {
-                    if let Some(rec_status) = recorder.record_can_sample(&accumulated) {
-                        let _ = app_handle.emit("recording-status", rec_status);
-                    }
+                    recorder.record_can_sample(&accumulated);
                     let _ = app_handle.emit("can-data-update", accumulated.clone());
                     accumulated.h2_flow_samples.clear();
                     last_emit = Instant::now();
@@ -1360,59 +1356,62 @@ async fn reconnect_db(state: State<'_, DbConfigState>) -> Result<String, String>
 // ── CSV telemetry recording & ride history commands ──
 
 #[tauri::command]
-fn get_recording_status(recorder: State<'_, RecorderState>) -> RecordingStatus {
-    recorder.status()
+async fn get_recording_status(recorder: State<'_, RecorderState>) -> Result<RecordingStatus, String> {
+    Ok(recorder.status())
 }
 
 #[tauri::command]
-fn start_recording<R: Runtime>(
+async fn get_recording_sample_count(recorder: State<'_, RecorderState>) -> Result<u64, String> {
+    Ok(recorder.sample_count())
+}
+
+#[tauri::command]
+async fn start_recording(
     source: String,
-    app_handle: AppHandle<R>,
-    recorder: State<'_, RecorderState>,
-) -> Result<RecordingStatus, String> {
-    let status = recorder.start_recording(&source)?;
-    let _ = app_handle.emit("recording-status", status.clone());
-    Ok(status)
-}
-
-#[tauri::command]
-async fn stop_recording<R: Runtime>(
-    app_handle: AppHandle<R>,
     recorder: State<'_, RecorderState>,
 ) -> Result<RecordingStatus, String> {
     let rec = recorder.inner().clone();
-    let status = tokio::task::spawn_blocking(move || rec.stop_recording())
+    tokio::task::spawn_blocking(move || rec.start_recording(&source))
         .await
-        .map_err(|e| format!("Błąd zapisu bufora CSV: {}", e))??;
-    let _ = app_handle.emit("recording-status", status.clone());
-    Ok(status)
+        .map_err(|e| format!("Błąd uruchamiania bufora CSV: {}", e))?
 }
 
 #[tauri::command]
-fn set_recording_dir<R: Runtime>(
-    path: String,
-    app_handle: AppHandle<R>,
+async fn stop_recording(
     recorder: State<'_, RecorderState>,
 ) -> Result<RecordingStatus, String> {
-    let status = recorder.set_save_dir(path)?;
-    let _ = app_handle.emit("recording-status", status.clone());
-    Ok(status)
+    let rec = recorder.inner().clone();
+    tokio::task::spawn_blocking(move || rec.stop_recording())
+        .await
+        .map_err(|e| format!("Błąd zapisu bufora CSV: {}", e))?
 }
 
 #[tauri::command]
-async fn pick_recording_dir<R: Runtime>(
-    app_handle: AppHandle<R>,
+async fn set_recording_dir(
+    path: String,
+    recorder: State<'_, RecorderState>,
+) -> Result<RecordingStatus, String> {
+    let rec = recorder.inner().clone();
+    tokio::task::spawn_blocking(move || rec.set_save_dir(path))
+        .await
+        .map_err(|e| format!("Błąd zmiany folderu zapisu: {}", e))?
+}
+
+#[tauri::command]
+async fn pick_recording_dir(
     recorder: State<'_, RecorderState>,
 ) -> Result<Option<RecordingStatus>, String> {
-    let initial = recorder.save_dir_path();
+    let rec = recorder.inner().clone();
+    let initial = rec.save_dir_path();
     let picked = tokio::task::spawn_blocking(move || pick_folder_native(Some(&initial)))
         .await
         .map_err(|e| format!("Błąd wątku wyboru folderu: {}", e))??;
 
     match picked {
         Some(dir) => {
-            let status = recorder.set_save_dir(dir)?;
-            let _ = app_handle.emit("recording-status", status.clone());
+            let status = tokio::task::spawn_blocking(move || rec.set_save_dir(dir))
+                .await
+                .map_err(|e| format!("Błąd zmiany folderu zapisu: {}", e))??;
             Ok(Some(status))
         }
         None => Ok(None),
@@ -1420,33 +1419,37 @@ async fn pick_recording_dir<R: Runtime>(
 }
 
 #[tauri::command]
-fn open_recording_dir(recorder: State<'_, RecorderState>) -> Result<(), String> {
+async fn open_recording_dir(recorder: State<'_, RecorderState>) -> Result<(), String> {
     let dir = recorder.save_dir_path();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Nie udało się utworzyć folderu '{}': {}", dir.display(), e))?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Nie udało się utworzyć folderu '{}': {}", dir.display(), e))?;
 
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer.exe")
-            .arg(&dir)
-            .spawn()
-            .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&dir)
-            .spawn()
-            .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&dir)
-            .spawn()
-            .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
-    }
-    Ok(())
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Nie udało się otworzyć folderu: {}", e))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Błąd otwierania folderu: {}", e))?
 }
 
 #[tauri::command]
@@ -1469,8 +1472,11 @@ async fn load_ride_data(
 }
 
 #[tauri::command]
-fn delete_ride(file_path: String, recorder: State<'_, RecorderState>) -> Result<(), String> {
-    recorder.delete_ride(&file_path)
+async fn delete_ride(file_path: String, recorder: State<'_, RecorderState>) -> Result<(), String> {
+    let rec = recorder.inner().clone();
+    tokio::task::spawn_blocking(move || rec.delete_ride(&file_path))
+        .await
+        .map_err(|e| format!("Błąd usuwania pliku: {}", e))?
 }
 
 /// Registers all application Tauri IPC command handlers onto any runtime builder (Wry or MockRuntime).
@@ -1490,6 +1496,7 @@ pub fn register_app_handlers<R: Runtime>(builder: tauri::Builder<R>) -> tauri::B
         disconnect_pcan,
         reconnect_pcan,
         get_recording_status,
+        get_recording_sample_count,
         start_recording,
         stop_recording,
         set_recording_dir,

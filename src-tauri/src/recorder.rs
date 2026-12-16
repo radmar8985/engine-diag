@@ -1,9 +1,10 @@
 use crate::{CanReadData, EngineData};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -95,9 +96,9 @@ struct RecorderConfig {
     save_dir: String,
 }
 
+#[derive(Clone, Copy)]
 struct BufferedSample {
     t_ms: u64,
-    t_iso: String,
     u_fc: f64,
     u_sc: f64,
     u_mc: f64,
@@ -115,6 +116,18 @@ struct BufferedSample {
     h2_lp_pressure: f64,
     h2_hp_pressure: f64,
     energy_wh: f64,
+}
+
+fn format_ms_to_local_iso(t_ms: u64) -> String {
+    let secs = (t_ms / 1000) as i64;
+    let nanos = ((t_ms % 1000) * 1_000_000) as u32;
+    match Local.timestamp_opt(secs, nanos).single() {
+        Some(dt) => dt.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
+        None => {
+            let dt: DateTime<Local> = SystemTime::now().into();
+            dt.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()
+        }
+    }
 }
 
 struct ActiveSession {
@@ -155,11 +168,12 @@ impl ActiveSession {
             .map_err(|e| format!("Błąd zapisu nagłówka CSV: {}", e))?;
 
         for s in &self.buffer {
+            let t_iso = format_ms_to_local_iso(s.t_ms);
             writeln!(
                 writer,
                 "{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.2},{:.2},{:.4},{:.4},{:.3},{:.3},{:.4}",
                 s.t_ms,
-                s.t_iso,
+                t_iso,
                 self.source,
                 s.u_fc,
                 s.u_sc,
@@ -209,6 +223,8 @@ impl Drop for RecorderInner {
 #[derive(Clone)]
 pub struct RecorderState {
     inner: Arc<Mutex<RecorderInner>>,
+    is_recording: Arc<AtomicBool>,
+    sample_count: Arc<AtomicU64>,
 }
 
 /// Resolves the default telemetry recording directory (`<User Documents>/engine-diag`).
@@ -253,15 +269,11 @@ pub fn next_versioned_csv_path(dir: &Path, date_str: &str) -> PathBuf {
     dir.join(format!("{}-v{}.csv", date_str, max_version + 1))
 }
 
-fn current_timestamp_ms_and_iso() -> (u64, String) {
-    let now_sys = SystemTime::now();
-    let ms = now_sys
+fn current_timestamp_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let dt: DateTime<Local> = now_sys.into();
-    let iso = dt.format("%Y-%m-%dT%H:%M:%S%.3f").to_string();
-    (ms, iso)
+        .unwrap_or(0)
 }
 
 fn load_persisted_save_dir(config_path: &Path) -> Option<PathBuf> {
@@ -300,7 +312,14 @@ impl RecorderState {
                 config_path,
                 session: None,
             })),
+            is_recording: Arc::new(AtomicBool::new(false)),
+            sample_count: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Lock-free read of the current buffered sample count.
+    pub fn sample_count(&self) -> u64 {
+        self.sample_count.load(Ordering::Relaxed)
     }
 
     pub fn status(&self) -> RecordingStatus {
@@ -380,7 +399,7 @@ impl RecorderState {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("{}-v1.csv", date_str));
 
-        let (started_at_ms, _) = current_timestamp_ms_and_iso();
+        let started_at_ms = current_timestamp_ms();
 
         guard.session = Some(ActiveSession {
             save_dir: guard.save_dir.clone(),
@@ -390,15 +409,19 @@ impl RecorderState {
             started_at_ms,
             buffer: Vec::with_capacity(4096),
         });
+        self.sample_count.store(0, Ordering::Relaxed);
+        self.is_recording.store(true, Ordering::Release);
 
         Ok(Self::build_status(&guard))
     }
 
     /// Stops recording and writes all buffered samples from RAM to the target `.csv` file in one batch.
     pub fn stop_recording(&self) -> Result<RecordingStatus, String> {
+        self.is_recording.store(false, Ordering::Release);
         let (session_opt, stopped_status) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let session = guard.session.take();
+            self.sample_count.store(0, Ordering::Relaxed);
             let status = Self::build_status(&guard);
             (session, status)
         };
@@ -411,15 +434,20 @@ impl RecorderState {
     }
 
     /// Appends a CAN telemetry snapshot into the in-memory buffer if recording is active for `"can"`.
-    /// No disk I/O occurs here; data is written to `.csv` when `stop_recording` is called.
-    pub fn record_can_sample(&self, data: &CanReadData) -> Option<RecordingStatus> {
+    /// Zero heap allocations and zero disk I/O occur here; CSV formatting & writing happen on `stop_recording`.
+    pub fn record_can_sample(&self, data: &CanReadData) {
+        if !self.is_recording.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let session = guard.session.as_mut()?;
+        let Some(session) = guard.session.as_mut() else {
+            return;
+        };
         if session.source != "can" {
-            return None;
+            return;
         }
 
-        let (t_ms, t_iso) = current_timestamp_ms_and_iso();
+        let t_ms = current_timestamp_ms();
         let p_sc = data.sc_voltage * data.sc_current;
         let p_mc = data.mc_supply_voltage * data.mc_supply_current;
         let h2_hp = if data.h2_hp_pressure != 0.0 {
@@ -430,7 +458,6 @@ impl RecorderState {
 
         session.buffer.push(BufferedSample {
             t_ms,
-            t_iso,
             u_fc: data.fc_output_voltage,
             u_sc: data.sc_voltage,
             u_mc: data.mc_supply_voltage,
@@ -449,27 +476,27 @@ impl RecorderState {
             h2_hp_pressure: h2_hp,
             energy_wh: data.energy_wh,
         });
-
-        let count = session.buffer.len();
-        if count == 1 || count % 20 == 0 {
-            return Some(Self::build_status(&guard));
-        }
-        None
+        self.sample_count
+            .store(session.buffer.len() as u64, Ordering::Relaxed);
     }
 
     /// Appends a Grafana (PostgreSQL) telemetry snapshot into the in-memory buffer if recording is active for `"grafana"`.
-    /// No disk I/O occurs here; data is written to `.csv` when `stop_recording` is called.
-    pub fn record_grafana_sample(&self, data: &EngineData) -> Option<RecordingStatus> {
+    /// Zero heap allocations and zero disk I/O occur here; CSV formatting & writing happen on `stop_recording`.
+    pub fn record_grafana_sample(&self, data: &EngineData) {
+        if !self.is_recording.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let session = guard.session.as_mut()?;
+        let Some(session) = guard.session.as_mut() else {
+            return;
+        };
         if session.source != "grafana" {
-            return None;
+            return;
         }
 
-        let (t_ms, t_iso) = current_timestamp_ms_and_iso();
+        let t_ms = current_timestamp_ms();
         session.buffer.push(BufferedSample {
             t_ms,
-            t_iso,
             u_fc: data.voltage1,
             u_sc: data.voltage2,
             u_mc: data.voltage3,
@@ -488,8 +515,8 @@ impl RecorderState {
             h2_hp_pressure: 0.0,
             energy_wh: 0.0,
         });
-
-        Some(Self::build_status(&guard))
+        self.sample_count
+            .store(session.buffer.len() as u64, Ordering::Relaxed);
     }
 
     pub fn save_dir_path(&self) -> PathBuf {
@@ -969,7 +996,8 @@ mod tests {
 
         // Grafana sample must be ignored while recording CAN
         let pg_data = EngineData::default();
-        assert!(recorder.record_grafana_sample(&pg_data).is_none());
+        recorder.record_grafana_sample(&pg_data);
+        assert_eq!(recorder.sample_count(), 2);
 
         // While recording is active, samples stay in the RAM buffer (no file written to disk yet)
         assert!(

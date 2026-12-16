@@ -414,7 +414,8 @@
     newPoints: TimedSample[],
     nowMs: number,
     xRange: [string, string],
-    maxPoints: number = CAN_MAX_POINTS
+    maxPoints: number = CAN_MAX_POINTS,
+    shouldDraw: boolean = true
   ): { samples: TimedSample[]; stats: ChartSeriesStats } {
     const next = pruneWindowSamples(
       [...samples, ...newPoints],
@@ -422,12 +423,14 @@
       CAN_WINDOW_MS,
       maxPoints
     );
-    Plotly.update(
-      chartEl,
-      { x: [next.map((s) => formatPlotlyTimestamp(s.t))], y: [next.map((s) => s.v)] },
-      { 'xaxis.range': xRange },
-      [0]
-    );
+    if (shouldDraw) {
+      Plotly.update(
+        chartEl,
+        { x: [next.map((s) => formatPlotlyTimestamp(s.t))], y: [next.map((s) => s.v)] },
+        { 'xaxis.range': xRange },
+        [0]
+      );
+    }
     const values = next.map((s) => s.v);
     const newest = newPoints.length > 0 ? newPoints[newPoints.length - 1].v : (values[values.length - 1] ?? 0);
     return {
@@ -441,9 +444,10 @@
     samples: TimedSample[],
     val: number,
     nowMs: number,
-    xRange: [string, string]
+    xRange: [string, string],
+    shouldDraw: boolean = true
   ): { samples: TimedSample[]; stats: ChartSeriesStats } {
-    return updateChartSeriesBatch(chartEl, samples, [{ t: nowMs, v: val }], nowMs, xRange, CAN_MAX_POINTS);
+    return updateChartSeriesBatch(chartEl, samples, [{ t: nowMs, v: val }], nowMs, xRange, CAN_MAX_POINTS, shouldDraw);
   }
 
   const statRows: { label: string; key: keyof ChartSeriesStats }[] = [
@@ -613,6 +617,9 @@
       canChartsInitialized = true;
     }
 
+    let lastChartDrawMs = 0;
+    const CAN_CHART_DRAW_INTERVAL_MS = 80;
+
     const unlistenCan = listen<CanReadData>('can-data-update', (event) => {
       if (!$canConnected) return;
       const d = event.payload;
@@ -688,14 +695,16 @@
       lcuBackFault = d.lcu_back_fault ?? false;
 
       if (canChartsInitialized && canChart1 && canChart2 && canChart3) {
+        const shouldDraw = nowMs - lastChartDrawMs >= CAN_CHART_DRAW_INTERVAL_MS;
+        if (shouldDraw) lastChartDrawMs = nowMs;
         const xRange = buildCanXAxisRange(nowMs);
-        const r1 = updateChartSeries(canChart1, chart1Samples, d.fc_output_voltage ?? 0, nowMs, xRange);
-        const r2 = updateChartSeries(canChart2, chart2Samples, d.fc_output_current ?? 0, nowMs, xRange);
+        const r1 = updateChartSeries(canChart1, chart1Samples, d.fc_output_voltage ?? 0, nowMs, xRange, shouldDraw);
+        const r2 = updateChartSeries(canChart2, chart2Samples, d.fc_output_current ?? 0, nowMs, xRange, shouldDraw);
         const flowBatch: TimedSample[] =
           d.h2_flow_samples && d.h2_flow_samples.length > 0
             ? d.h2_flow_samples.map((s) => ({ t: s.t_ms || nowMs, v: s.flow }))
             : [{ t: nowMs, v: d.h2_flow ?? 0 }];
-        const r3 = updateChartSeriesBatch(canChart3, chart3Samples, flowBatch, nowMs, xRange, CAN_FLOW_MAX_POINTS);
+        const r3 = updateChartSeriesBatch(canChart3, chart3Samples, flowBatch, nowMs, xRange, CAN_FLOW_MAX_POINTS, shouldDraw);
         chart1Samples = r1.samples;
         chart2Samples = r2.samples;
         chart3Samples = r3.samples;

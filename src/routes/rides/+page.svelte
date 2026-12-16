@@ -257,8 +257,8 @@
     }
   }
 
-  let prevSaveDir = $state('');
-  let prevRecording = $state(false);
+  let prevSaveDir = '';
+  let prevRecording = false;
 
   $effect(() => {
     const dir = $recordingStatus.save_dir;
@@ -278,6 +278,16 @@
     prevSaveDir = $recordingStatus.save_dir;
     prevRecording = $recordingStatus.recording;
     refreshRides(true);
+
+    return () => {
+      [voltChart, currChart, powerChart, h2Chart, tempChart, driveChart].forEach((el) => {
+        if (el) {
+          try {
+            Plotly.purge(el);
+          } catch {}
+        }
+      });
+    };
   });
 </script>
 
