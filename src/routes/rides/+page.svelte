@@ -78,107 +78,135 @@
     };
   }
 
+  let renderToken = 0;
+
+  function nextFrame(): Promise<void> {
+    if (typeof requestAnimationFrame === 'undefined') {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  }
+
   async function renderCharts(data: RideData) {
+    const token = ++renderToken;
     await tick();
+    if (token !== renderToken) return;
     const xs = data.points.map((p) => p.t_iso.replace('T', ' '));
 
-    if (voltChart) {
-      Plotly.newPlot(
-        voltChart,
-        [
-          { x: xs, y: data.points.map((p) => p.u_fc), type: 'scatter', mode: 'lines', name: 'U_FC (V)', line: { color: '#3b82f6', width: 2 } },
-          { x: xs, y: data.points.map((p) => p.u_sc), type: 'scatter', mode: 'lines', name: 'U_SC (V)', line: { color: '#60a5fa', width: 1.5, dash: 'dot' } },
-          { x: xs, y: data.points.map((p) => p.u_mc), type: 'scatter', mode: 'lines', name: 'U_MC (V)', line: { color: '#93c5fd', width: 1.5, dash: 'dash' } }
-        ],
-        buildRideLayout('Napięcie (V)'),
-        ridePlotlyOptions
-      );
-    }
-
-    if (currChart) {
-      Plotly.newPlot(
-        currChart,
-        [
-          { x: xs, y: data.points.map((p) => p.i_fc), type: 'scatter', mode: 'lines', name: 'I_FC (A)', line: { color: '#10b981', width: 2 } },
-          { x: xs, y: data.points.map((p) => p.i_sc), type: 'scatter', mode: 'lines', name: 'I_SC (A)', line: { color: '#34d399', width: 1.5, dash: 'dot' } },
-          { x: xs, y: data.points.map((p) => p.i_mc), type: 'scatter', mode: 'lines', name: 'I_MC (A)', line: { color: '#6ee7b7', width: 1.5, dash: 'dash' } }
-        ],
-        buildRideLayout('Prąd (A)'),
-        ridePlotlyOptions
-      );
-    }
-
-    if (powerChart) {
-      Plotly.newPlot(
-        powerChart,
-        [
-          { x: xs, y: data.points.map((p) => p.p_fc), type: 'scatter', mode: 'lines', name: 'P_FC (W)', line: { color: '#ec4899', width: 2 } },
-          { x: xs, y: data.points.map((p) => p.p_sc), type: 'scatter', mode: 'lines', name: 'P_SC (W)', line: { color: '#f472b6', width: 1.5, dash: 'dot' } },
-          { x: xs, y: data.points.map((p) => p.p_mc), type: 'scatter', mode: 'lines', name: 'P_MC (W)', line: { color: '#f9a8d4', width: 1.5, dash: 'dash' } }
-        ],
-        buildRideLayout('Moc (W)'),
-        ridePlotlyOptions
-      );
-    }
-
-    if (h2Chart && hasH2Data(data)) {
-      Plotly.newPlot(
-        h2Chart,
-        [
-          { x: xs, y: data.points.map((p) => p.h2_flow), type: 'scatter', mode: 'lines', name: 'Przepływ H₂ (Ln/min)', line: { color: '#06b6d4', width: 2 } },
-          { x: xs, y: data.points.map((p) => p.h2_lp_pressure), type: 'scatter', mode: 'lines', name: 'Ciśnienie LP (bar)', yaxis: 'y2', line: { color: '#a855f7', width: 1.5, dash: 'dot' } }
-        ],
-        buildRideLayout('Przepływ H₂ (Ln/min)', {
-          margin: { t: 12, r: 52, l: 48, b: 36 },
-          yaxis2: {
-            title: 'Ciśnienie LP (bar)',
-            overlaying: 'y',
-            side: 'right',
-            gridcolor: 'transparent',
-            tickfont: { color: '#a855f7' }
+    const steps: Array<() => void> = [
+      () => {
+        if (voltChart) {
+          Plotly.newPlot(
+            voltChart,
+            [
+              { x: xs, y: data.points.map((p) => p.u_fc), type: 'scatter', mode: 'lines', name: 'U_FC (V)', line: { color: '#3b82f6', width: 2 } },
+              { x: xs, y: data.points.map((p) => p.u_sc), type: 'scatter', mode: 'lines', name: 'U_SC (V)', line: { color: '#60a5fa', width: 1.5, dash: 'dot' } },
+              { x: xs, y: data.points.map((p) => p.u_mc), type: 'scatter', mode: 'lines', name: 'U_MC (V)', line: { color: '#93c5fd', width: 1.5, dash: 'dash' } }
+            ],
+            buildRideLayout('Napięcie (V)'),
+            ridePlotlyOptions
+          );
+        }
+      },
+      () => {
+        if (currChart) {
+          Plotly.newPlot(
+            currChart,
+            [
+              { x: xs, y: data.points.map((p) => p.i_fc), type: 'scatter', mode: 'lines', name: 'I_FC (A)', line: { color: '#10b981', width: 2 } },
+              { x: xs, y: data.points.map((p) => p.i_sc), type: 'scatter', mode: 'lines', name: 'I_SC (A)', line: { color: '#34d399', width: 1.5, dash: 'dot' } },
+              { x: xs, y: data.points.map((p) => p.i_mc), type: 'scatter', mode: 'lines', name: 'I_MC (A)', line: { color: '#6ee7b7', width: 1.5, dash: 'dash' } }
+            ],
+            buildRideLayout('Prąd (A)'),
+            ridePlotlyOptions
+          );
+        }
+      },
+      () => {
+        if (powerChart) {
+          Plotly.newPlot(
+            powerChart,
+            [
+              { x: xs, y: data.points.map((p) => p.p_fc), type: 'scatter', mode: 'lines', name: 'P_FC (W)', line: { color: '#ec4899', width: 2 } },
+              { x: xs, y: data.points.map((p) => p.p_sc), type: 'scatter', mode: 'lines', name: 'P_SC (W)', line: { color: '#f472b6', width: 1.5, dash: 'dot' } },
+              { x: xs, y: data.points.map((p) => p.p_mc), type: 'scatter', mode: 'lines', name: 'P_MC (W)', line: { color: '#f9a8d4', width: 1.5, dash: 'dash' } }
+            ],
+            buildRideLayout('Moc (W)'),
+            ridePlotlyOptions
+          );
+        }
+      },
+      () => {
+        if (h2Chart && hasH2Data(data)) {
+          Plotly.newPlot(
+            h2Chart,
+            [
+              { x: xs, y: data.points.map((p) => p.h2_flow), type: 'scatter', mode: 'lines', name: 'Przepływ H₂ (Ln/min)', line: { color: '#06b6d4', width: 2 } },
+              { x: xs, y: data.points.map((p) => p.h2_lp_pressure), type: 'scatter', mode: 'lines', name: 'Ciśnienie LP (bar)', yaxis: 'y2', line: { color: '#a855f7', width: 1.5, dash: 'dot' } }
+            ],
+            buildRideLayout('Przepływ H₂ (Ln/min)', {
+              margin: { t: 12, r: 52, l: 48, b: 36 },
+              yaxis2: {
+                title: 'Ciśnienie LP (bar)',
+                overlaying: 'y',
+                side: 'right',
+                gridcolor: 'transparent',
+                tickfont: { color: '#a855f7' }
+              }
+            }),
+            ridePlotlyOptions
+          );
+        }
+      },
+      () => {
+        if (tempChart) {
+          Plotly.newPlot(
+            tempChart,
+            [
+              { x: xs, y: data.points.map((p) => p.temperature), type: 'scatter', mode: 'lines', name: 'Temperatura (°C)', line: { color: '#f59e0b', width: 2 } }
+            ],
+            buildRideLayout('Temp (°C)'),
+            ridePlotlyOptions
+          );
+        }
+      },
+      () => {
+        if (driveChart) {
+          const hasSpeed = data.stats.max_speed > 0;
+          const traces: Record<string, unknown>[] = [
+            { x: xs, y: data.points.map((p) => p.rpm), type: 'scatter', mode: 'lines', name: 'RPM', line: { color: '#8b5cf6', width: 2 } }
+          ];
+          const extraLayout: Record<string, unknown> = {};
+          if (hasSpeed) {
+            traces.push({
+              x: xs,
+              y: data.points.map((p) => p.speed),
+              type: 'scatter',
+              mode: 'lines',
+              name: 'Prędkość (km/h)',
+              yaxis: 'y2',
+              line: { color: '#22c55e', width: 1.8 }
+            });
+            extraLayout.margin = { t: 12, r: 52, l: 48, b: 36 };
+            extraLayout.yaxis2 = {
+              title: 'Prędkość (km/h)',
+              overlaying: 'y',
+              side: 'right',
+              gridcolor: 'transparent',
+              tickfont: { color: '#22c55e' }
+            };
           }
-        }),
-        ridePlotlyOptions
-      );
-    }
-
-    if (tempChart) {
-      Plotly.newPlot(
-        tempChart,
-        [
-          { x: xs, y: data.points.map((p) => p.temperature), type: 'scatter', mode: 'lines', name: 'Temperatura (°C)', line: { color: '#f59e0b', width: 2 } }
-        ],
-        buildRideLayout('Temp (°C)'),
-        ridePlotlyOptions
-      );
-    }
-
-    if (driveChart) {
-      const hasSpeed = data.stats.max_speed > 0;
-      const traces: Record<string, unknown>[] = [
-        { x: xs, y: data.points.map((p) => p.rpm), type: 'scatter', mode: 'lines', name: 'RPM', line: { color: '#8b5cf6', width: 2 } }
-      ];
-      const extraLayout: Record<string, unknown> = {};
-      if (hasSpeed) {
-        traces.push({
-          x: xs,
-          y: data.points.map((p) => p.speed),
-          type: 'scatter',
-          mode: 'lines',
-          name: 'Prędkość (km/h)',
-          yaxis: 'y2',
-          line: { color: '#22c55e', width: 1.8 }
-        });
-        extraLayout.margin = { t: 12, r: 52, l: 48, b: 36 };
-        extraLayout.yaxis2 = {
-          title: 'Prędkość (km/h)',
-          overlaying: 'y',
-          side: 'right',
-          gridcolor: 'transparent',
-          tickfont: { color: '#22c55e' }
-        };
+          Plotly.newPlot(driveChart, traces, buildRideLayout('RPM', extraLayout), ridePlotlyOptions);
+        }
       }
-      Plotly.newPlot(driveChart, traces, buildRideLayout('RPM', extraLayout), ridePlotlyOptions);
+    ];
+
+    for (let i = 0; i < steps.length; i++) {
+      if (token !== renderToken) return;
+      steps[i]();
+      if (i + 1 < steps.length) {
+        await nextFrame();
+      }
     }
   }
 
@@ -187,13 +215,13 @@
     loadingRide = true;
     errorMsg = null;
     try {
-      const data = await invoke<RideData>('load_ride_data', { filePath: path, maxPoints: 2500 });
+      const data = await invoke<RideData>('load_ride_data', { filePath: path, maxPoints: 1000 });
       rideData = data;
+      loadingRide = false;
       await renderCharts(data);
     } catch (err: any) {
       errorMsg = typeof err === 'string' ? err : (err?.message || 'Nie udało się wczytać pliku przejazdu');
       rideData = null;
-    } finally {
       loadingRide = false;
     }
   }
@@ -280,6 +308,7 @@
     refreshRides(true);
 
     return () => {
+      renderToken++;
       [voltChart, currChart, powerChart, h2Chart, tempChart, driveChart].forEach((el) => {
         if (el) {
           try {

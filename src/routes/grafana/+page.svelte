@@ -185,6 +185,13 @@
     return () => {
       unlistenPg.then((u) => u());
       unlistenDbStatus.then((u) => u());
+      [voltChart, currChart, tempChart, rpmChart, powerChart].forEach((el) => {
+        if (el) {
+          try {
+            Plotly.purge(el);
+          } catch {}
+        }
+      });
     };
   });
 </script>

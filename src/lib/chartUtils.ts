@@ -4,10 +4,30 @@ export const MAX_POINTS = 60;
 export const CAN_WINDOW_MS = 60_000;
 export const CAN_MAX_POINTS = 3000;
 export const CAN_FLOW_MAX_POINTS = 6000;
+export const CAN_CHART_DISPLAY_POINTS = 400;
 
 export interface TimedSample {
   t: number;
   v: number;
+  ts?: string;
+}
+
+/**
+ * Downsamples a time-series array to at most `maxDisplayPoints` for responsive SVG rendering,
+ * preserving the first and last points.
+ */
+export function downsampleSamples(
+  samples: TimedSample[],
+  maxDisplayPoints: number = CAN_CHART_DISPLAY_POINTS
+): TimedSample[] {
+  const len = samples.length;
+  if (len <= maxDisplayPoints || maxDisplayPoints < 2) return samples;
+  const out = new Array<TimedSample>(maxDisplayPoints);
+  const lastIdx = len - 1;
+  for (let i = 0; i < maxDisplayPoints; i++) {
+    out[i] = samples[Math.floor((i * lastIdx) / (maxDisplayPoints - 1))];
+  }
+  return out;
 }
 
 /**

@@ -6,6 +6,7 @@ import {
   CAN_FLOW_MAX_POINTS,
   formatPlotlyTimestamp,
   pruneWindowSamples,
+  downsampleSamples,
   fmtVal,
   getStatus,
   calcAvg,
@@ -55,5 +56,14 @@ describe('chartUtils unit tests', () => {
       { t: 75_000, v: 3 },
       { t: 100_000, v: 4 }
     ]);
+  });
+
+  it('downsamples large series while preserving first and last samples', () => {
+    const samples = Array.from({ length: 1000 }, (_, i) => ({ t: i * 10, v: i }));
+    const reduced = downsampleSamples(samples, 50);
+    expect(reduced.length).toBe(50);
+    expect(reduced[0]).toEqual(samples[0]);
+    expect(reduced[reduced.length - 1]).toEqual(samples[999]);
+    expect(downsampleSamples(samples.slice(0, 10), 50).length).toBe(10);
   });
 });

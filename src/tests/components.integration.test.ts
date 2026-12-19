@@ -58,6 +58,7 @@ function emitTauriEvent(name: string, payload: unknown) {
   }
 }
 
+import Plotly from 'plotly.js-dist-min';
 import GrafanaPage from '../routes/grafana/+page.svelte';
 import CanPage from '../routes/can/+page.svelte';
 import RidesPage from '../routes/rides/+page.svelte';
@@ -68,6 +69,7 @@ describe('Svelte component integration tests', () => {
   beforeEach(() => {
     for (const k of Object.keys(listeners)) delete listeners[k];
     invokeMock.mockReset();
+    vi.mocked(Plotly.newPlot).mockClear();
     localStorage.clear();
     canConnected.set(false);
     canConnectionInfo.set({
@@ -549,7 +551,10 @@ describe('Svelte component integration tests', () => {
       expect(invokeMock).toHaveBeenCalledWith('list_rides');
       expect(invokeMock).toHaveBeenCalledWith('load_ride_data', {
         filePath: 'C:\\Users\\Test\\Documents\\engine-diag\\2026-12-15-v2.csv',
-        maxPoints: 2500,
+        maxPoints: 1000,
+      });
+      await waitFor(() => {
+        expect(Plotly.newPlot).toHaveBeenCalledTimes(6);
       });
     });
   });

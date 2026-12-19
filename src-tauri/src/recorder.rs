@@ -601,7 +601,7 @@ fn parse_csv_row(line: &str) -> Option<(String, RidePoint)> {
     Some((source, point))
 }
 
-/// Summarizes a single CSV ride file without holding all points in memory.
+/// Summarizes a single CSV ride file without holding all points or allocating per line.
 pub fn summarize_ride_file(path: &Path) -> Result<RideSummary, String> {
     let meta = fs::metadata(path).map_err(|e| format!("Błąd odczytu metadanych: {}", e))?;
     let file_size_bytes = meta.len();
@@ -611,7 +611,8 @@ pub fn summarize_ride_file(path: &Path) -> Result<RideSummary, String> {
         .unwrap_or_default();
 
     let file = File::open(path).map_err(|e| format!("Błąd otwarcia pliku: {}", e))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = String::with_capacity(256);
 
     let mut source = "can".to_string();
     let mut started_at_iso = String::new();
@@ -624,38 +625,87 @@ pub fn summarize_ride_file(path: &Path) -> Result<RideSummary, String> {
     let mut max_speed: f64 = 0.0;
     let mut max_temp: f64 = 0.0;
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = match line_res {
-            Ok(l) => l,
+    let mut line_idx = 0usize;
+    loop {
+        line_buf.clear();
+        let bytes = match reader.read_line(&mut line_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
             Err(_) => continue,
         };
-        if idx == 0 && line.starts_with("timestamp_ms") {
+        if bytes == 0 {
+            break;
+        }
+        let line = line_buf.trim();
+        let current_idx = line_idx;
+        line_idx += 1;
+
+        if current_idx == 0 && line.starts_with("timestamp_ms") {
             continue;
         }
-        if line.trim().is_empty() {
+        if line.is_empty() {
             continue;
         }
-        if let Some((row_source, pt)) = parse_csv_row(&line) {
-            if sample_count == 0 {
-                source = row_source;
-                started_at_iso = pt.t_iso;
-                started_at_ms = pt.t_ms;
-            }
-            last_ms = pt.t_ms;
-            sample_count += 1;
-            sum_p_fc += pt.p_fc;
-            if pt.p_fc > max_power_fc {
-                max_power_fc = pt.p_fc;
-            }
-            if pt.rpm > max_rpm {
-                max_rpm = pt.rpm;
-            }
-            if pt.speed > max_speed {
-                max_speed = pt.speed;
-            }
-            if pt.temperature > max_temp {
-                max_temp = pt.temperature;
-            }
+
+        let mut cols = line.split(',');
+        let Some(t_ms) = cols.next().and_then(|s| s.trim().parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(iso_col) = cols.next() else {
+            continue;
+        };
+        let Some(src_col) = cols.next() else {
+            continue;
+        };
+
+        // Columns 3..8 are u_fc..i_mc (skip 6 columns to reach col 9 = p_fc)
+        let Some(p_fc_col) = cols.nth(6) else {
+            continue;
+        };
+        let p_fc = p_fc_col
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        // Skip col 10 (p_sc), col 11 (p_mc) -> col 12 (temperature)
+        let temp = cols
+            .nth(2)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        // Col 13 (rpm)
+        let rpm = cols
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        // Col 14 (speed, optional)
+        let speed = cols
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+
+        if sample_count == 0 {
+            source = src_col.trim().to_string();
+            started_at_iso = iso_col.trim().to_string();
+            started_at_ms = t_ms;
+        }
+        last_ms = t_ms;
+        sample_count += 1;
+        sum_p_fc += p_fc;
+        if p_fc > max_power_fc {
+            max_power_fc = p_fc;
+        }
+        if rpm > max_rpm {
+            max_rpm = rpm;
+        }
+        if speed > max_speed {
+            max_speed = speed;
+        }
+        if temp > max_temp {
+            max_temp = temp;
         }
     }
 

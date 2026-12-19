@@ -10,11 +10,10 @@
     CAN_WINDOW_MS,
     CAN_MAX_POINTS,
     CAN_FLOW_MAX_POINTS,
+    CAN_CHART_DISPLAY_POINTS,
     formatPlotlyTimestamp,
-    pruneWindowSamples,
+    downsampleSamples,
     fmtVal,
-    calcAvg,
-    calcRms,
     type TimedSample
   } from '$lib/chartUtils';
   import { canConnected, canConnectionInfo } from '$lib/stores';
@@ -408,46 +407,69 @@
     }
   }
 
-  function updateChartSeriesBatch(
-    chartEl: HTMLElement,
+  function appendAndPruneInPlace(
     samples: TimedSample[],
     newPoints: TimedSample[],
     nowMs: number,
-    xRange: [string, string],
-    maxPoints: number = CAN_MAX_POINTS,
-    shouldDraw: boolean = true
-  ): { samples: TimedSample[]; stats: ChartSeriesStats } {
-    const next = pruneWindowSamples(
-      [...samples, ...newPoints],
-      nowMs,
-      CAN_WINDOW_MS,
-      maxPoints
-    );
-    if (shouldDraw) {
-      Plotly.update(
-        chartEl,
-        { x: [next.map((s) => formatPlotlyTimestamp(s.t))], y: [next.map((s) => s.v)] },
-        { 'xaxis.range': xRange },
-        [0]
-      );
+    maxPoints: number
+  ): ChartSeriesStats {
+    for (let i = 0; i < newPoints.length; i++) {
+      const p = newPoints[i];
+      if (!p.ts) p.ts = formatPlotlyTimestamp(p.t);
+      samples.push(p);
     }
-    const values = next.map((s) => s.v);
-    const newest = newPoints.length > 0 ? newPoints[newPoints.length - 1].v : (values[values.length - 1] ?? 0);
+
+    const cutoff = nowMs - CAN_WINDOW_MS;
+    let dropCount = 0;
+    while (dropCount < samples.length && samples[dropCount].t < cutoff) {
+      dropCount++;
+    }
+    const remaining = samples.length - dropCount;
+    if (remaining > maxPoints) {
+      dropCount += remaining - maxPoints;
+    }
+    if (dropCount > 0) {
+      samples.splice(0, dropCount);
+    }
+
+    const n = samples.length;
+    if (n === 0) {
+      return { newest: 0, average: 0, rms: 0 };
+    }
+    let sum = 0;
+    let sumSq = 0;
+    for (let i = 0; i < n; i++) {
+      const v = samples[i].v;
+      sum += v;
+      sumSq += v * v;
+    }
+    const newest = newPoints.length > 0 ? newPoints[newPoints.length - 1].v : samples[n - 1].v;
     return {
-      samples: next,
-      stats: { newest, average: calcAvg(values), rms: calcRms(values) }
+      newest,
+      average: sum / n,
+      rms: Math.sqrt(sumSq / n)
     };
   }
 
-  function updateChartSeries(
+  function drawChartSeries(
     chartEl: HTMLElement,
     samples: TimedSample[],
-    val: number,
-    nowMs: number,
-    xRange: [string, string],
-    shouldDraw: boolean = true
-  ): { samples: TimedSample[]; stats: ChartSeriesStats } {
-    return updateChartSeriesBatch(chartEl, samples, [{ t: nowMs, v: val }], nowMs, xRange, CAN_MAX_POINTS, shouldDraw);
+    xRange: [string, string]
+  ) {
+    const view = downsampleSamples(samples, CAN_CHART_DISPLAY_POINTS);
+    const xs = new Array<string>(view.length);
+    const ys = new Array<number>(view.length);
+    for (let i = 0; i < view.length; i++) {
+      const s = view[i];
+      xs[i] = s.ts ?? formatPlotlyTimestamp(s.t);
+      ys[i] = s.v;
+    }
+    Plotly.update(
+      chartEl,
+      { x: [xs], y: [ys] },
+      { 'xaxis.range': xRange },
+      [0]
+    );
   }
 
   const statRows: { label: string; key: keyof ChartSeriesStats }[] = [
@@ -618,7 +640,18 @@
     }
 
     let lastChartDrawMs = 0;
-    const CAN_CHART_DRAW_INTERVAL_MS = 80;
+    let chartDrawRafId: number | null = null;
+    const CAN_CHART_DRAW_INTERVAL_MS = 200;
+
+    function flushCanCharts(nowMs: number) {
+      chartDrawRafId = null;
+      if (!canChartsInitialized || !canChart1 || !canChart2 || !canChart3) return;
+      lastChartDrawMs = nowMs;
+      const xRange = buildCanXAxisRange(nowMs);
+      drawChartSeries(canChart1, chart1Samples, xRange);
+      drawChartSeries(canChart2, chart2Samples, xRange);
+      drawChartSeries(canChart3, chart3Samples, xRange);
+    }
 
     const unlistenCan = listen<CanReadData>('can-data-update', (event) => {
       if (!$canConnected) return;
@@ -695,28 +728,40 @@
       lcuBackFault = d.lcu_back_fault ?? false;
 
       if (canChartsInitialized && canChart1 && canChart2 && canChart3) {
-        const shouldDraw = nowMs - lastChartDrawMs >= CAN_CHART_DRAW_INTERVAL_MS;
-        if (shouldDraw) lastChartDrawMs = nowMs;
-        const xRange = buildCanXAxisRange(nowMs);
-        const r1 = updateChartSeries(canChart1, chart1Samples, d.fc_output_voltage ?? 0, nowMs, xRange, shouldDraw);
-        const r2 = updateChartSeries(canChart2, chart2Samples, d.fc_output_current ?? 0, nowMs, xRange, shouldDraw);
+        const nowTs = formatPlotlyTimestamp(nowMs);
+        const s1 = appendAndPruneInPlace(chart1Samples, [{ t: nowMs, v: d.fc_output_voltage ?? 0, ts: nowTs }], nowMs, CAN_MAX_POINTS);
+        const s2 = appendAndPruneInPlace(chart2Samples, [{ t: nowMs, v: d.fc_output_current ?? 0, ts: nowTs }], nowMs, CAN_MAX_POINTS);
         const flowBatch: TimedSample[] =
           d.h2_flow_samples && d.h2_flow_samples.length > 0
-            ? d.h2_flow_samples.map((s) => ({ t: s.t_ms || nowMs, v: s.flow }))
-            : [{ t: nowMs, v: d.h2_flow ?? 0 }];
-        const r3 = updateChartSeriesBatch(canChart3, chart3Samples, flowBatch, nowMs, xRange, CAN_FLOW_MAX_POINTS, shouldDraw);
-        chart1Samples = r1.samples;
-        chart2Samples = r2.samples;
-        chart3Samples = r3.samples;
-        canStats = { chart1: r1.stats, chart2: r2.stats, chart3: r3.stats };
+            ? d.h2_flow_samples.map((s) => {
+                const t = s.t_ms || nowMs;
+                return { t, v: s.flow, ts: formatPlotlyTimestamp(t) };
+              })
+            : [{ t: nowMs, v: d.h2_flow ?? 0, ts: nowTs }];
+        const s3 = appendAndPruneInPlace(chart3Samples, flowBatch, nowMs, CAN_FLOW_MAX_POINTS);
+        canStats = { chart1: s1, chart2: s2, chart3: s3 };
+
+        if (lastChartDrawMs === 0) {
+          flushCanCharts(nowMs);
+        } else if (chartDrawRafId === null && nowMs - lastChartDrawMs >= CAN_CHART_DRAW_INTERVAL_MS) {
+          chartDrawRafId = requestAnimationFrame(() => flushCanCharts(Date.now()));
+        }
       }
     });
 
     return () => {
+      if (chartDrawRafId !== null) cancelAnimationFrame(chartDrawRafId);
       unlistenCan.then((u) => u());
       unlistenCanStatus.then((u) => u());
       unlistenCanInfo.then((u) => u());
       clearAllPendingTimeouts();
+      [canChart1, canChart2, canChart3].forEach((el) => {
+        if (el) {
+          try {
+            Plotly.purge(el);
+          } catch {}
+        }
+      });
     };
   });
 </script>

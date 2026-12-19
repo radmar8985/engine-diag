@@ -150,9 +150,12 @@ pub fn format_pcan_channel_label(channel: u16) -> String {
     }
 }
 
+pub const SYSTEM_ENABLE_CYCLE_MS: u64 = 100;
+
 pub struct CanState {
     pub holder: PcanHolder,
     pub manual_disconnected: Arc<AtomicBool>,
+    pub system_enable_cyclic: Arc<AtomicBool>,
 }
 
 impl CanState {
@@ -160,6 +163,7 @@ impl CanState {
         Self {
             holder,
             manual_disconnected,
+            system_enable_cyclic: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -809,8 +813,10 @@ fn disconnect_can(
     pcan_holder: &PcanHolder,
     was_connected: &mut bool,
     accumulated: &mut CanReadData,
+    system_enable_cyclic: &Arc<AtomicBool>,
     manual_disconnected: bool,
 ) {
+    system_enable_cyclic.store(false, Ordering::SeqCst);
     set_driver(pcan_holder, None);
     set_can_connected(app_handle, was_connected, false, None, manual_disconnected);
     *accumulated = CanReadData::default();
@@ -820,6 +826,7 @@ fn start_can_stream(
     app_handle: AppHandle,
     pcan_holder: PcanHolder,
     manual_disconnected: Arc<AtomicBool>,
+    system_enable_cyclic: Arc<AtomicBool>,
     recorder: RecorderState,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -828,14 +835,24 @@ fn start_can_stream(
         let parser = create_dbc_parser();
         let mut accumulated = CanReadData::default();
         let mut was_connected = false;
-        let mut last_emit = Instant::now();
+        let mut last_record = Instant::now();
+        let mut last_ui_emit = Instant::now();
+        let mut last_system_enable_tx = Instant::now();
         const POLL_INTERVAL_MS: u64 = 10; // 100 Hz PCAN polling (preserves every flowmeter frame)
-        const EMIT_INTERVAL_MS: u64 = 20; // 50 Hz UI telemetry refresh
+        const RECORD_INTERVAL_MS: u64 = 20; // 50 Hz RAM CSV buffering
+        const UI_EMIT_INTERVAL_MS: u64 = 100; // 10 Hz WebView2 UI telemetry refresh (avoids ExecuteScript saturation)
 
         loop {
             if manual_disconnected.load(Ordering::SeqCst) {
                 if was_connected || pcan_holder.read().ok().is_some_and(|g| g.is_some()) {
-                    disconnect_can(&app_handle, &pcan_holder, &mut was_connected, &mut accumulated, true);
+                    disconnect_can(
+                        &app_handle,
+                        &pcan_holder,
+                        &mut was_connected,
+                        &mut accumulated,
+                        &system_enable_cyclic,
+                        true,
+                    );
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
@@ -847,7 +864,14 @@ fn start_can_stream(
                 Some(d) => {
                     if !d.is_hardware_ok() {
                         eprintln!("[CAN] Wykryto fizyczne odłączenie adaptera PCAN-USB (sprawdzenie sprzętowe)");
-                        disconnect_can(&app_handle, &pcan_holder, &mut was_connected, &mut accumulated, false);
+                        disconnect_can(
+                            &app_handle,
+                            &pcan_holder,
+                            &mut was_connected,
+                            &mut accumulated,
+                            &system_enable_cyclic,
+                            false,
+                        );
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         continue;
                     }
@@ -886,6 +910,13 @@ fn start_can_stream(
 
             set_can_connected(&app_handle, &mut was_connected, true, Some(driver.channel()), false);
 
+            let prev_fccu_state = (
+                accumulated.fccu_state,
+                accumulated.fccu_main_valve,
+                accumulated.fccu_purge_valve,
+                accumulated.fccu_fan_state,
+                accumulated.fccu_fan_duty,
+            );
             let mut frames_read = 0u32;
             let mut hardware_lost = false;
             loop {
@@ -911,16 +942,56 @@ fn start_can_stream(
                     }
                 }
             }
+            let fccu_state_changed = (
+                accumulated.fccu_state,
+                accumulated.fccu_main_valve,
+                accumulated.fccu_purge_valve,
+                accumulated.fccu_fan_state,
+                accumulated.fccu_fan_duty,
+            ) != prev_fccu_state;
+
+            if !hardware_lost
+                && system_enable_cyclic.load(Ordering::SeqCst)
+                && last_system_enable_tx.elapsed() >= Duration::from_millis(SYSTEM_ENABLE_CYCLE_MS)
+            {
+                if let Err(err) = driver.write(0x510, &[0x01]) {
+                    if !is_status_hardware_ok(err) || !driver.is_hardware_ok() {
+                        eprintln!(
+                            "[CAN TX] Błąd cyklicznego wysyłania FCCU_SYSTEM_ENABLE (0x510): 0x{:05X} — adapter odłączony!",
+                            err
+                        );
+                        hardware_lost = true;
+                    } else {
+                        eprintln!(
+                            "[CAN TX] Ostrzeżenie przy cyklicznym wysyłaniu FCCU_SYSTEM_ENABLE (0x510): 0x{:05X}",
+                            err
+                        );
+                    }
+                }
+                last_system_enable_tx = Instant::now();
+            }
 
             if hardware_lost {
-                disconnect_can(&app_handle, &pcan_holder, &mut was_connected, &mut accumulated, false);
+                disconnect_can(
+                    &app_handle,
+                    &pcan_holder,
+                    &mut was_connected,
+                    &mut accumulated,
+                    &system_enable_cyclic,
+                    false,
+                );
                 tokio::time::sleep(Duration::from_millis(500)).await;
             } else {
-                if last_emit.elapsed() >= Duration::from_millis(EMIT_INTERVAL_MS) {
+                if last_record.elapsed() >= Duration::from_millis(RECORD_INTERVAL_MS) {
                     recorder.record_can_sample(&accumulated);
+                    last_record = Instant::now();
+                }
+                if fccu_state_changed
+                    || last_ui_emit.elapsed() >= Duration::from_millis(UI_EMIT_INTERVAL_MS)
+                {
                     let _ = app_handle.emit("can-data-update", accumulated.clone());
                     accumulated.h2_flow_samples.clear();
-                    last_emit = Instant::now();
+                    last_ui_emit = Instant::now();
                 }
                 tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
             }
@@ -1035,6 +1106,11 @@ pub fn execute_fccu_command(
 
     let (can_id, name, payload) = encode_fccu_command(command_type, state)?;
     let state_label = if state { "ON" } else { "OFF" };
+
+    if command_type == "system_enable" && !state {
+        can_state.system_enable_cyclic.store(false, Ordering::SeqCst);
+    }
+
     println!(
         "[CAN TX] {} (0x{:08X}): [0x{:02X}] → {}",
         name, can_id, payload[0], state_label
@@ -1046,6 +1122,14 @@ pub fn execute_fccu_command(
     driver
         .write(can_id, &payload)
         .map_err(|e| format!("CAN write error 0x{:05X} for {}", e, name))?;
+
+    if command_type == "system_enable" && state {
+        can_state.system_enable_cyclic.store(true, Ordering::SeqCst);
+        return Ok(format!(
+            "{} → {} (cyklicznie co {} ms)",
+            name, state_label, SYSTEM_ENABLE_CYCLE_MS
+        ));
+    }
 
     Ok(format!("{} → {}", name, state_label))
 }
@@ -1192,7 +1276,7 @@ pub fn reconnect_db_state(state: &DbConfigState) {
 /// command_type: "system_enable" | "main_valve" | "manual_purge" | "fan_on"
 /// state: true = ON (0x01), false = OFF (0x00)
 #[tauri::command]
-fn send_fccu_command(
+async fn send_fccu_command(
     command_type: String,
     state: bool,
     can_state: State<'_, CanState>,
@@ -1202,7 +1286,7 @@ fn send_fccu_command(
 
 /// Send `FCCU_FAN (0x80000513 → 0x513)` with `CMD_FAN_ON` and `CMD_FAN_DUTY` (`0..=100%`).
 #[tauri::command]
-fn send_fccu_fan(
+async fn send_fccu_fan(
     state: bool,
     duty: u8,
     can_state: State<'_, CanState>,
@@ -1213,7 +1297,7 @@ fn send_fccu_fan(
 /// Send FCCU settings
 /// DBC messages: FCCU_FAN_SETTINGS (0x80000520 → 0x520) and FCCU_VALVE_SETTINGS (0x80000521 → 0x521)
 #[tauri::command]
-fn send_fccu_settings(
+async fn send_fccu_settings(
     fan_mode: u8,
     purge_interval: u16,
     p_gain: u16,
@@ -1234,7 +1318,7 @@ fn send_fccu_settings(
 /// Send MCU lighting commands
 /// DBC message: MCU_LIGHTING (0x80000400 → 0x400)
 #[tauri::command]
-fn send_lighting(
+async fn send_lighting(
     headlight: bool,
     position_light: bool,
     brake_light: bool,
@@ -1255,13 +1339,13 @@ fn send_lighting(
 }
 
 #[tauri::command]
-fn get_can_status(can_state: State<'_, CanState>) -> bool {
-    read_can_status(&can_state)
+async fn get_can_status(can_state: State<'_, CanState>) -> Result<bool, String> {
+    Ok(read_can_status(&can_state))
 }
 
 #[tauri::command]
-fn get_can_connection_info(can_state: State<'_, CanState>) -> CanConnectionInfo {
-    read_can_connection_info(&can_state)
+async fn get_can_connection_info(can_state: State<'_, CanState>) -> Result<CanConnectionInfo, String> {
+    Ok(read_can_connection_info(&can_state))
 }
 
 #[tauri::command]
@@ -1270,6 +1354,7 @@ async fn disconnect_pcan<R: Runtime>(
     can_state: State<'_, CanState>,
 ) -> Result<String, String> {
     can_state.manual_disconnected.store(true, Ordering::SeqCst);
+    can_state.system_enable_cyclic.store(false, Ordering::SeqCst);
     set_driver(&can_state.holder, None);
     let info = CanConnectionInfo {
         connected: false,
@@ -1571,18 +1656,21 @@ pub fn run() {
 
             let pcan_holder = Arc::new(RwLock::new(pcan_initial));
             let can_manual_disconnected = Arc::new(AtomicBool::new(false));
-
-            // Manage PCAN state for commands
-            app.manage(CanState::new(
+            let can_state = CanState::new(
                 pcan_holder.clone(),
                 can_manual_disconnected.clone(),
-            ));
+            );
+            let system_enable_cyclic = can_state.system_enable_cyclic.clone();
+
+            // Manage PCAN state for commands
+            app.manage(can_state);
 
             // Start CAN receive stream
             start_can_stream(
                 app.handle().clone(),
                 pcan_holder,
                 can_manual_disconnected,
+                system_enable_cyclic,
                 recorder_state,
             );
 
@@ -1893,5 +1981,23 @@ mod tests {
         let loaded = load_db_config_from_path(&temp_env);
         let _ = std::fs::remove_file(&temp_env);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn test_system_enable_cyclic_flag_lifecycle() {
+        let can_state = CanState::new(
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!can_state.system_enable_cyclic.load(Ordering::SeqCst));
+
+        // Enabling without adapter fails and must not arm cyclic TX
+        assert!(execute_fccu_command("system_enable", true, &can_state).is_err());
+        assert!(!can_state.system_enable_cyclic.load(Ordering::SeqCst));
+
+        // Disabling always clears cyclic TX immediately even if adapter is gone
+        can_state.system_enable_cyclic.store(true, Ordering::SeqCst);
+        assert!(execute_fccu_command("system_enable", false, &can_state).is_err());
+        assert!(!can_state.system_enable_cyclic.load(Ordering::SeqCst));
     }
 }
