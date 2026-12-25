@@ -217,7 +217,25 @@ export interface CanStatistics {
 }
 
 /**
- * PostgreSQL / TimescaleDB connection configuration
+ * PostgreSQL TLS transport mode
+ */
+export type DbTlsMode = 'auto' | 'require' | 'disable';
+
+/**
+ * Public PostgreSQL / TimescaleDB configuration returned by the backend
+ * (never exposes the raw password; secrets are stored in the OS credential store)
+ */
+export interface DbConfigPublic {
+  host: string;
+  port: number;
+  user: string;
+  dbname: string;
+  tls_mode?: DbTlsMode;
+  has_password?: boolean;
+}
+
+/**
+ * PostgreSQL / TimescaleDB connection configuration form state
  */
 export interface DbConfig {
   host: string;
@@ -225,6 +243,7 @@ export interface DbConfig {
   user: string;
   password: string;
   dbname: string;
+  tls_mode: DbTlsMode;
 }
 
 /**

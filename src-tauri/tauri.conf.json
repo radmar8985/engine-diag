@@ -35,7 +35,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDgyNzg4QkNGQ0Y0Q0YxMjEKUldRaDhVelB6NHQ0Z3RjSWdPQjRZclJaUGdkRTB2WG1yTHJuWDJmQlFnaUgyajN5OHNVd3N5Yi8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ4RUY2RUUwRDVDNEMzRgpSV1EvVEZ3Tjd2YU9EWStncnFFa3BjOHEvZmJDbWN6UXdCakYzUVJqVmJHVVN4aE5sQVpvQVR0VAo=",
       "endpoints": [
         "https://github.com/radmar8985/engine-diag/releases/latest/download/latest.json"
       ],

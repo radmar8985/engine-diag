@@ -16,8 +16,9 @@ async function installTauriMock(page: Page, initial: MockTauriOptions = {}) {
       host: 'localhost',
       port: 5432,
       user: 'postgres',
-      password: 'admin',
       dbname: 'engine_db',
+      tls_mode: 'auto',
+      has_password: false,
     };
     let dbStatus = {
       connected: Boolean(opts.dbConnected),
@@ -88,9 +89,20 @@ async function installTauriMock(page: Page, initial: MockTauriOptions = {}) {
             return dbConfig;
           case 'get_db_status':
             return dbStatus;
-          case 'save_db_config':
-            dbConfig = args.config as typeof dbConfig;
-            return 'Dane zapisane pomyślnie. Trwa łączenie z bazą...';
+          case 'save_db_config': {
+            const cfg = args.config as Record<string, unknown>;
+            dbConfig = {
+              host: String(cfg.host ?? dbConfig.host),
+              port: Number(cfg.port ?? dbConfig.port),
+              user: String(cfg.user ?? dbConfig.user),
+              dbname: String(cfg.dbname ?? dbConfig.dbname),
+              tls_mode: String(cfg.tls_mode ?? 'auto'),
+              has_password: Boolean(cfg.password) || (dbConfig.has_password && !cfg.clear_password),
+            };
+            return 'Dane zapisane pomyślnie (hasło w systemowym magazynie poświadczeń). Trwa łączenie z bazą...';
+          }
+          case 'migrate_legacy_db_config':
+            return false;
           case 'get_can_status':
             return canIsConnected;
           case 'reconnect_pcan':

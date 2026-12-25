@@ -1,12 +1,21 @@
+pub mod db_config;
 pub mod pcan;
 pub mod recorder;
 
+pub use db_config::{
+    build_pg_config, build_rustls_connector, default_legacy_env_paths, is_local_host,
+    load_or_migrate_db_config, load_persisted_db_config, resolve_db_config_path,
+    save_persisted_db_config, scrub_pg_keys_from_env_file, should_use_tls, validate_db_config,
+    CredentialStore, DbConfig, DbConfigPublic, DbTlsMode, LegacyDbConfigInput,
+    MemoryCredentialStore, OsKeyringStore, PersistedDbConfig, SaveDbConfigInput,
+};
 use pcan::{is_status_hardware_ok, PcanDriver, PCAN_BAUD_500K};
 use recorder::{
     load_ride_from_path, pick_folder_native, resolve_default_save_dir, RecorderState,
     RecordingStatus, RideData, RideSummary,
 };
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -213,27 +222,6 @@ fn emit_can_connection_info<R: Runtime>(app_handle: &AppHandle<R>, info: &CanCon
 // ── PostgreSQL configuration & state ──
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct DbConfig {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub password: String,
-    pub dbname: String,
-}
-
-impl Default for DbConfig {
-    fn default() -> Self {
-        Self {
-            host: "localhost".to_string(),
-            port: 5432,
-            user: "postgres".to_string(),
-            password: "admin".to_string(),
-            dbname: "engine_db".to_string(),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DbStatus {
     pub connected: bool,
     pub message: String,
@@ -243,84 +231,8 @@ pub struct DbConfigState {
     pub tx: tokio::sync::watch::Sender<DbConfig>,
     pub status: Arc<RwLock<DbStatus>>,
     pub manual_disconnected: Arc<AtomicBool>,
-}
-
-pub fn load_db_config_from_path(path: &std::path::Path) -> DbConfig {
-    let mut cfg = DbConfig::default();
-    if let Ok(iter) = dotenvy::from_path_iter(path) {
-        for item in iter.flatten() {
-            match item.0.as_str() {
-                "PG_HOST" => cfg.host = item.1,
-                "PG_PORT" => {
-                    if let Ok(p) = item.1.parse::<u16>() {
-                        cfg.port = p;
-                    }
-                }
-                "PG_USER" => cfg.user = item.1,
-                "PG_PASSWORD" => cfg.password = item.1,
-                "PG_DBNAME" => cfg.dbname = item.1,
-                _ => {}
-            }
-        }
-    }
-    cfg
-}
-
-fn load_initial_db_config() -> DbConfig {
-    dotenvy::dotenv().ok();
-    let defaults = DbConfig::default();
-    let env_or = |key: &str, default: String| std::env::var(key).unwrap_or(default);
-    DbConfig {
-        host: env_or("PG_HOST", defaults.host),
-        port: std::env::var("PG_PORT")
-            .ok()
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(defaults.port),
-        user: env_or("PG_USER", defaults.user),
-        password: env_or("PG_PASSWORD", defaults.password),
-        dbname: env_or("PG_DBNAME", defaults.dbname),
-    }
-}
-
-fn format_env_value(val: &str) -> String {
-    let escaped = val
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('$', "\\$")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    format!("\"{}\"", escaped)
-}
-
-pub fn save_db_config_to_path(config: &DbConfig, path: &std::path::Path) -> Result<(), String> {
-    let content = format!(
-        "PG_HOST={}\nPG_PORT={}\nPG_USER={}\nPG_PASSWORD={}\nPG_DBNAME={}\n",
-        format_env_value(config.host.trim()),
-        config.port,
-        format_env_value(config.user.trim()),
-        format_env_value(&config.password),
-        format_env_value(config.dbname.trim()),
-    );
-    std::fs::write(path, content).map_err(|e| format!("Błąd zapisu pliku .env: {}", e))
-}
-
-fn save_db_config_to_env(config: &DbConfig) -> Result<(), String> {
-    std::env::set_var("PG_HOST", &config.host);
-    std::env::set_var("PG_PORT", config.port.to_string());
-    std::env::set_var("PG_USER", &config.user);
-    std::env::set_var("PG_PASSWORD", &config.password);
-    std::env::set_var("PG_DBNAME", &config.dbname);
-
-    let mut written = false;
-    for p in [".env", "../.env"].map(std::path::Path::new) {
-        if p.exists() && save_db_config_to_path(config, p).is_ok() {
-            written = true;
-        }
-    }
-    if !written {
-        save_db_config_to_path(config, std::path::Path::new(".env"))?;
-    }
-    Ok(())
+    pub config_path: PathBuf,
+    pub cred_store: Arc<dyn CredentialStore>,
 }
 
 // ── PostgreSQL stream (Grafana tab) ──
@@ -351,18 +263,6 @@ fn format_pg_error(e: &tokio_postgres::Error) -> String {
     e.to_string()
 }
 
-fn build_pg_config(cfg: &DbConfig) -> tokio_postgres::Config {
-    let mut pg_cfg = tokio_postgres::Config::new();
-    pg_cfg
-        .host(cfg.host.trim())
-        .port(cfg.port)
-        .user(cfg.user.trim())
-        .password(&cfg.password)
-        .dbname(cfg.dbname.trim())
-        .connect_timeout(Duration::from_secs(5));
-    pg_cfg
-}
-
 fn start_pg_stream(
     app_handle: AppHandle,
     mut config_rx: tokio::sync::watch::Receiver<DbConfig>,
@@ -384,40 +284,90 @@ fn start_pg_stream(
             }
 
             let current_config = config_rx.borrow_and_update().clone();
+            let use_tls = should_use_tls(&current_config);
             let pg_config = build_pg_config(&current_config);
 
             update_db_status(
                 &app_handle,
                 &status_arc,
                 false,
-                format!("Łączenie z {}:{}...", current_config.host, current_config.port),
+                format!(
+                    "Łączenie z {}:{}{}...",
+                    current_config.host,
+                    current_config.port,
+                    if use_tls { " (TLS)" } else { "" }
+                ),
             );
 
             println!(
-                "Łączenie z PostgreSQL: host={} port={} user={} dbname={}",
-                current_config.host, current_config.port, current_config.user, current_config.dbname
+                "Łączenie z PostgreSQL: host={} port={} user={} dbname={} tls={}",
+                current_config.host,
+                current_config.port,
+                current_config.user,
+                current_config.dbname,
+                use_tls
             );
 
-            let connect_result = tokio::select! {
-                res = pg_config.connect(NoTls) => Some(res),
-                _ = config_rx.changed() => None,
+            let connect_result = if use_tls {
+                match build_rustls_connector() {
+                    Ok(tls) => {
+                        tokio::select! {
+                            res = pg_config.connect(tls) => Some(res.map(|(c, conn)| {
+                                tokio::spawn(async move {
+                                    if let Err(e) = conn.await {
+                                        eprintln!("PostgreSQL TLS connection error: {:?}", e);
+                                    }
+                                });
+                                c
+                            })),
+                            _ = config_rx.changed() => None,
+                        }
+                    }
+                    Err(tls_err) => {
+                        eprintln!("Błąd konfiguracji TLS dla PostgreSQL: {}", tls_err);
+                        update_db_status(
+                            &app_handle,
+                            &status_arc,
+                            false,
+                            format!("Błąd TLS: {}", tls_err),
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                            _ = config_rx.changed() => {}
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    res = pg_config.connect(NoTls) => Some(res.map(|(c, conn)| {
+                        tokio::spawn(async move {
+                            if let Err(e) = conn.await {
+                                eprintln!("PostgreSQL connection error: {:?}", e);
+                            }
+                        });
+                        c
+                    })),
+                    _ = config_rx.changed() => None,
+                }
             };
 
             let client = match connect_result {
-                Some(Ok((client, connection))) => {
-                    tokio::spawn(async move {
-                        if let Err(e) = connection.await {
-                            eprintln!("PostgreSQL connection error: {:?}", e);
-                        }
-                    });
-                    println!("Połączono z PostgreSQL/TimescaleDB!");
+                Some(Ok(client)) => {
+                    println!(
+                        "Połączono z PostgreSQL/TimescaleDB{}!",
+                        if use_tls { " (TLS)" } else { "" }
+                    );
                     update_db_status(
                         &app_handle,
                         &status_arc,
                         true,
                         format!(
-                            "Połączono ({} @ {}:{})",
-                            current_config.dbname, current_config.host, current_config.port
+                            "Połączono ({}{} @ {}:{})",
+                            if use_tls { "TLS: " } else { "" },
+                            current_config.dbname,
+                            current_config.host,
+                            current_config.port
                         ),
                     );
                     client
@@ -1057,23 +1007,6 @@ pub fn encode_lighting(
         | ((hazard as u8) << 5)
 }
 
-/// Validates PostgreSQL connection settings before saving.
-pub fn validate_db_config(config: &DbConfig) -> Result<(), String> {
-    if config.host.trim().is_empty() {
-        return Err("Host nie może być pusty".to_string());
-    }
-    if config.port == 0 {
-        return Err("Port musi być w zakresie 1-65535".to_string());
-    }
-    if config.dbname.trim().is_empty() {
-        return Err("Nazwa bazy danych nie może być pusta".to_string());
-    }
-    if config.user.trim().is_empty() {
-        return Err("Użytkownik nie może być pusty".to_string());
-    }
-    Ok(())
-}
-
 /// Executes `FCCU_FAN (0x513)` transmission with explicit `CMD_FAN_ON` and `CMD_FAN_DUTY` (`0..=100%`).
 pub fn execute_fccu_fan(state: bool, duty: u8, can_state: &CanState) -> Result<String, String> {
     let (can_id, name, payload) = encode_fccu_fan(state, duty);
@@ -1217,37 +1150,127 @@ pub fn read_can_status(can_state: &CanState) -> bool {
         .unwrap_or(false)
 }
 
-/// Validates and propagates updated DB configuration into `DbConfigState` (and optionally a `.env` file path).
+/// Validates and persists updated DB configuration:
+/// - non-secret fields to the single JSON config file in the user's config directory
+/// - password to the OS credential store (preserving existing secret when left blank)
 pub fn apply_db_config(
-    config: DbConfig,
+    input: SaveDbConfigInput,
     state: &DbConfigState,
-    env_path: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    validate_db_config(&config)?;
-    let normalized = DbConfig {
-        host: config.host.trim().to_string(),
-        port: config.port,
-        user: config.user.trim().to_string(),
-        password: config.password,
-        dbname: config.dbname.trim().to_string(),
+    let existing_password = state.tx.borrow().password.clone();
+    let new_password_provided = input
+        .password
+        .as_deref()
+        .is_some_and(|p| !p.is_empty());
+
+    let effective_password = if input.clear_password {
+        String::new()
+    } else if new_password_provided {
+        input.password.unwrap_or_default()
+    } else {
+        existing_password
     };
-    let mut persist_warning: Option<String> = None;
-    match env_path {
-        Some(path) => save_db_config_to_path(&normalized, path)?,
-        None => {
-            if let Err(e) = save_db_config_to_env(&normalized) {
-                eprintln!("[DB] Ostrzeżenie: nie udało się zapisać .env ({}), łączenie mimo to...", e);
-                persist_warning = Some(e);
+
+    let normalized = DbConfig {
+        host: input.host.trim().to_string(),
+        port: input.port,
+        user: input.user.trim().to_string(),
+        password: effective_password,
+        dbname: input.dbname.trim().to_string(),
+        tls_mode: input.tls_mode,
+    };
+    validate_db_config(&normalized)?;
+
+    save_persisted_db_config(&state.config_path, &PersistedDbConfig::from(&normalized))?;
+
+    if input.clear_password {
+        state.cred_store.delete_password()?;
+    } else if new_password_provided {
+        state.cred_store.set_password(&normalized.password)?;
+    }
+
+    state.manual_disconnected.store(false, Ordering::SeqCst);
+    let _ = state.tx.send(normalized);
+    Ok("Dane zapisane pomyślnie (hasło w systemowym magazynie poświadczeń). Trwa łączenie z bazą...".to_string())
+}
+
+/// One-time migration of legacy `localStorage` DB configuration sent from the frontend.
+/// Stores non-secret fields in the single user config file (if not yet present)
+/// and moves any plaintext password to the OS credential store (if not yet present).
+pub fn migrate_legacy_db_config_state(
+    legacy: LegacyDbConfigInput,
+    state: &DbConfigState,
+) -> Result<bool, String> {
+    let mut next_cfg = state.tx.borrow().clone();
+    let mut migrated = false;
+
+    if !state.config_path.exists() {
+        let has_any = legacy.host.is_some()
+            || legacy.port.is_some()
+            || legacy.user.is_some()
+            || legacy.dbname.is_some();
+        if has_any {
+            let defaults = DbConfig::default();
+            let host = legacy
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&defaults.host)
+                .to_string();
+            let port = legacy.port.filter(|&p| p > 0).unwrap_or(defaults.port);
+            let user = legacy
+                .user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&defaults.user)
+                .to_string();
+            let dbname = legacy
+                .dbname
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&defaults.dbname)
+                .to_string();
+            let mut tls_mode = legacy.tls_mode.unwrap_or(DbTlsMode::Auto);
+            if !is_local_host(&host) && tls_mode == DbTlsMode::Disable {
+                tls_mode = DbTlsMode::Auto;
+            }
+
+            let candidate = DbConfig {
+                host,
+                port,
+                user,
+                password: next_cfg.password.clone(),
+                dbname,
+                tls_mode,
+            };
+            if validate_db_config(&candidate).is_ok() {
+                save_persisted_db_config(
+                    &state.config_path,
+                    &PersistedDbConfig::from(&candidate),
+                )?;
+                next_cfg = candidate;
+                migrated = true;
             }
         }
     }
-    state.manual_disconnected.store(false, Ordering::SeqCst);
-    let _ = state.tx.send(normalized);
-    if let Some(warn) = persist_warning {
-        Ok(format!("Trwa łączenie z bazą... (uwaga: {})", warn))
-    } else {
-        Ok("Dane zapisane pomyślnie. Trwa łączenie z bazą...".to_string())
+
+    let existing_pw = state.cred_store.get_password()?.unwrap_or_default();
+    if existing_pw.is_empty() {
+        if let Some(pw) = legacy.password.filter(|p| !p.is_empty()) {
+            state.cred_store.set_password(&pw)?;
+            next_cfg.password = pw;
+            migrated = true;
+        }
     }
+
+    if migrated {
+        let _ = state.tx.send(next_cfg);
+    }
+
+    Ok(migrated)
 }
 
 /// Disconnects the PostgreSQL background stream and prevents automatic reconnect until reconnected.
@@ -1398,8 +1421,8 @@ async fn reconnect_pcan<R: Runtime>(
 }
 
 #[tauri::command]
-fn get_db_config(state: State<'_, DbConfigState>) -> DbConfig {
-    state.tx.borrow().clone()
+fn get_db_config(state: State<'_, DbConfigState>) -> DbConfigPublic {
+    DbConfigPublic::from(&*state.tx.borrow())
 }
 
 #[tauri::command]
@@ -1416,10 +1439,18 @@ fn get_db_status(state: State<'_, DbConfigState>) -> DbStatus {
 
 #[tauri::command]
 async fn save_db_config(
-    config: DbConfig,
+    config: SaveDbConfigInput,
     state: State<'_, DbConfigState>,
 ) -> Result<String, String> {
-    apply_db_config(config, &state, None)
+    apply_db_config(config, &state)
+}
+
+#[tauri::command]
+async fn migrate_legacy_db_config(
+    legacy: LegacyDbConfigInput,
+    state: State<'_, DbConfigState>,
+) -> Result<bool, String> {
+    migrate_legacy_db_config_state(legacy, &state)
 }
 
 #[tauri::command]
@@ -1574,6 +1605,7 @@ pub fn register_app_handlers<R: Runtime>(builder: tauri::Builder<R>) -> tauri::B
         get_db_config,
         get_db_status,
         save_db_config,
+        migrate_legacy_db_config,
         disconnect_db,
         reconnect_db,
         get_can_status,
@@ -1597,36 +1629,46 @@ pub fn register_app_handlers<R: Runtime>(builder: tauri::Builder<R>) -> tauri::B
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (config_tx, config_rx) = tokio::sync::watch::channel(load_initial_db_config());
-    let db_status = Arc::new(RwLock::new(DbStatus {
-        connected: false,
-        message: "Inicjalizacja połączenia...".to_string(),
-    }));
-    let db_manual_disconnected = Arc::new(AtomicBool::new(false));
-
-    let db_state = DbConfigState {
-        tx: config_tx,
-        status: db_status.clone(),
-        manual_disconnected: db_manual_disconnected.clone(),
-    };
-
     register_app_handlers(
         tauri::Builder::default()
             .plugin(tauri_plugin_opener::init())
-            .plugin(tauri_plugin_process::init())
-            .manage(db_state),
+            .plugin(tauri_plugin_process::init()),
     )
         .setup(move |app| {
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
 
+            let app_cfg_dir = app.path().app_config_dir().ok();
+            let db_config_path = resolve_db_config_path(app_cfg_dir.clone());
+            let cred_store: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::default());
+            let initial_db_cfg = load_or_migrate_db_config(
+                &db_config_path,
+                &default_legacy_env_paths(),
+                cred_store.as_ref(),
+            );
+
+            // Load any remaining non-secret environment variables (e.g. PCAN_CHANNEL, DBC_FILE_PATH)
+            // after PG_* credentials have been migrated and scrubbed from legacy .env files.
+            dotenvy::dotenv().ok();
+
+            let (config_tx, config_rx) = tokio::sync::watch::channel(initial_db_cfg);
+            let db_status = Arc::new(RwLock::new(DbStatus {
+                connected: false,
+                message: "Inicjalizacja połączenia...".to_string(),
+            }));
+            let db_manual_disconnected = Arc::new(AtomicBool::new(false));
+            let db_state = DbConfigState {
+                tx: config_tx,
+                status: db_status.clone(),
+                manual_disconnected: db_manual_disconnected.clone(),
+                config_path: db_config_path,
+                cred_store,
+            };
+            app.manage(db_state);
+
             let default_rec_dir = resolve_default_save_dir(app.path().document_dir().ok());
-            let rec_cfg_path = app
-                .path()
-                .app_config_dir()
-                .ok()
-                .map(|d| d.join("recorder_config.json"));
+            let rec_cfg_path = app_cfg_dir.map(|d| d.join("recorder_config.json"));
             let recorder_state = RecorderState::new(default_rec_dir, rec_cfg_path);
             app.manage(recorder_state.clone());
 
@@ -1962,25 +2004,6 @@ mod tests {
 
         let empty_user = DbConfig { user: "".into(), ..valid };
         assert!(validate_db_config(&empty_user).is_err());
-    }
-
-    #[test]
-    fn test_db_config_env_roundtrip_with_special_chars() {
-        let temp_env = std::env::temp_dir().join(format!(
-            "engine_diag_special_chars_{}.env",
-            std::process::id()
-        ));
-        let cfg = DbConfig {
-            host: "127.0.0.1".to_string(),
-            port: 5432,
-            user: "postgres".to_string(),
-            password: "p@ss#word $123 \"quoted\"".to_string(),
-            dbname: "engine_db".to_string(),
-        };
-        save_db_config_to_path(&cfg, &temp_env).expect("write .env");
-        let loaded = load_db_config_from_path(&temp_env);
-        let _ = std::fs::remove_file(&temp_env);
-        assert_eq!(loaded, cfg);
     }
 
     #[test]

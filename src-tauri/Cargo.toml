@@ -25,6 +25,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 libloading = "0.8"
 dotenvy = "0.15.7"
 can_decode = "0.7.2"

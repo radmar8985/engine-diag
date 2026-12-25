@@ -93,10 +93,17 @@ describe('Svelte component integration tests', () => {
   });
 
   describe('Grafana view (+page.svelte)', () => {
-    it('disables charts when DB is disconnected while keeping credentials form enabled', async () => {
+    it('disables charts when DB is disconnected while keeping credentials form enabled and never writes password to localStorage', async () => {
       invokeMock.mockImplementation(async (cmd: string) => {
         if (cmd === 'get_db_config') {
-          return { host: 'localhost', port: 5432, user: 'postgres', password: 'secret', dbname: 'engine_db' };
+          return {
+            host: 'localhost',
+            port: 5432,
+            user: 'postgres',
+            dbname: 'engine_db',
+            tls_mode: 'auto',
+            has_password: true,
+          };
         }
         if (cmd === 'get_db_status') {
           return { connected: false, message: 'Brak połączenia' };
@@ -127,12 +134,20 @@ describe('Svelte component integration tests', () => {
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('save_db_config', {
-          config: expect.objectContaining({ host: '192.168.1.50' }),
+          config: expect.objectContaining({
+            host: '192.168.1.50',
+            tls_mode: 'auto',
+            password: null,
+            clear_password: false,
+          }),
         });
       });
 
+      // Plaintext config/password must never be saved to localStorage
+      expect(localStorage.getItem('engine_db_config')).toBeNull();
+
       // When DB connects via event, charts unlock and Disconnect button appears
-      emitTauriEvent('db-connection-status', { connected: true, message: 'Połączono (engine_db @ 127.0.0.1:5432)' });
+      emitTauriEvent('db-connection-status', { connected: true, message: 'Połączono (TLS: engine_db @ 192.168.1.50:5432)' });
       await waitFor(() => {
         const wrapper = container.querySelector('.charts-area-wrapper');
         expect(wrapper?.classList.contains('disabled')).toBe(false);
@@ -142,6 +157,55 @@ describe('Svelte component integration tests', () => {
       await fireEvent.click(disconnectBtn);
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('disconnect_db');
+      });
+    });
+
+    it('migrates and removes legacy plaintext engine_db_config from localStorage on mount', async () => {
+      localStorage.setItem(
+        'engine_db_config',
+        JSON.stringify({
+          host: '10.0.0.15',
+          port: 5433,
+          user: 'legacy_user',
+          password: 'legacy_plaintext_pw',
+          dbname: 'legacy_db',
+        })
+      );
+
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'migrate_legacy_db_config') return true;
+        if (cmd === 'get_db_config') {
+          return {
+            host: '10.0.0.15',
+            port: 5433,
+            user: 'legacy_user',
+            dbname: 'legacy_db',
+            tls_mode: 'auto',
+            has_password: true,
+          };
+        }
+        if (cmd === 'get_db_status') {
+          return { connected: false, message: 'Brak połączenia' };
+        }
+        return null;
+      });
+
+      render(GrafanaPage);
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('migrate_legacy_db_config', {
+          legacy: expect.objectContaining({
+            host: '10.0.0.15',
+            port: 5433,
+            user: 'legacy_user',
+            password: 'legacy_plaintext_pw',
+            dbname: 'legacy_db',
+          }),
+        });
+      });
+
+      await waitFor(() => {
+        expect(localStorage.getItem('engine_db_config')).toBeNull();
       });
     });
   });

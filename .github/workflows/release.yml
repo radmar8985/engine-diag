@@ -6,13 +6,25 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   publish-tauri:
+    environment: release
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify no private keys in repository
+        shell: pwsh
+        run: |
+          $leaked = Get-ChildItem -Recurse -File -Include *.key,*.pem,*.p12,*.pfx | Where-Object { $_.FullName -notmatch '\\(node_modules|target|\.git)\\' }
+          if ($leaked) {
+            Write-Error "Private key files detected in repository: $($leaked.FullName -join ', ')"
+            exit 1
+          }
 
       - uses: actions/setup-node@v4
         with:

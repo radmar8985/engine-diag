@@ -5,7 +5,7 @@
   import Plotly from 'plotly.js-dist-min';
   import { baseLayout, plotlyOptions, MAX_POINTS } from '$lib/chartUtils';
   import { dbStatus } from '$lib/stores';
-  import type { EngineData, DbConfig, DbStatus } from '$lib/types';
+  import type { EngineData, DbConfig, DbConfigPublic, DbStatus, DbTlsMode } from '$lib/types';
 
   let voltChart: HTMLElement;
   let currChart: HTMLElement;
@@ -14,20 +14,40 @@
   let powerChart: HTMLElement;
   let grafanaChartsInitialized = false;
 
-  // DB Configuration form state
+  const LEGACY_LOCALSTORAGE_KEY = 'engine_db_config';
+
+  function isLocalHost(host: string): boolean {
+    const normalized = String(host ?? '')
+      .trim()
+      .replace(/^\[/, '')
+      .replace(/\]$/, '')
+      .toLowerCase();
+    if (!normalized) return false;
+    if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
+    if (normalized === '::1') return true;
+    return /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(normalized);
+  }
+
+  // DB Configuration form state (password is never persisted in localStorage or returned from backend)
   let dbConfig: DbConfig = $state({
     host: 'localhost',
     port: 5432,
     user: 'postgres',
     password: '',
-    dbname: 'engine_db'
+    dbname: 'engine_db',
+    tls_mode: 'auto'
   });
+  let hasStoredPassword = $state(false);
+  let clearStoredPassword = $state(false);
+  let formDirty = false;
   let showPassword = $state(false);
   let isSaving = $state(false);
   let isDisconnecting = $state(false);
   let isReconnecting = $state(false);
   let saveFeedback = $state<{ type: 'success' | 'error'; message: string } | null>(null);
   let isConfigExpanded = $state(true);
+
+  let isRemoteHost = $derived(!isLocalHost(dbConfig.host));
 
   const grafanaCharts = {
     voltages: {
@@ -68,20 +88,49 @@
     isSaving = true;
     saveFeedback = null;
     try {
-      const payload: DbConfig = {
-        host: String(dbConfig.host ?? '').trim(),
-        port: Number(dbConfig.port) || 5432,
-        user: String(dbConfig.user ?? '').trim(),
-        password: String(dbConfig.password ?? ''),
-        dbname: String(dbConfig.dbname ?? '').trim()
+      const host = String(dbConfig.host ?? '').trim();
+      const port = Number(dbConfig.port) || 5432;
+      const user = String(dbConfig.user ?? '').trim();
+      const dbname = String(dbConfig.dbname ?? '').trim();
+      const enteredPassword = String(dbConfig.password ?? '');
+      const tlsMode: DbTlsMode =
+        !isLocalHost(host) && dbConfig.tls_mode === 'disable'
+          ? 'auto'
+          : (dbConfig.tls_mode ?? 'auto');
+
+      const payload = {
+        host,
+        port,
+        user,
+        dbname,
+        tls_mode: tlsMode,
+        password: enteredPassword.length > 0 ? enteredPassword : null,
+        clear_password: clearStoredPassword && enteredPassword.length === 0
       };
-      dbConfig = payload;
+
       const res = await invoke<string>('save_db_config', { config: payload });
+
+      // Ensure no legacy plaintext copy ever remains in localStorage
       try {
-        localStorage.setItem('engine_db_config', JSON.stringify(payload));
-      } catch (e) {
-        console.warn('Nie udało się zapisać konfiguracji do localStorage:', e);
+        localStorage.removeItem(LEGACY_LOCALSTORAGE_KEY);
+      } catch {}
+
+      dbConfig = {
+        host,
+        port,
+        user,
+        dbname,
+        tls_mode: tlsMode,
+        password: ''
+      };
+      if (enteredPassword.length > 0) {
+        hasStoredPassword = true;
+        clearStoredPassword = false;
+      } else if (payload.clear_password) {
+        hasStoredPassword = false;
+        clearStoredPassword = false;
       }
+
       saveFeedback = { type: 'success', message: res };
       setTimeout(() => {
         if (saveFeedback?.type === 'success') saveFeedback = null;
@@ -93,6 +142,45 @@
       };
     } finally {
       isSaving = false;
+    }
+  }
+
+  async function migrateLegacyLocalStorageIfPresent() {
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(LEGACY_LOCALSTORAGE_KEY);
+    } catch {
+      return;
+    }
+    if (!raw) return;
+
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        const legacy = {
+          host: typeof parsed.host === 'string' ? parsed.host : undefined,
+          port: typeof parsed.port === 'number' ? parsed.port : Number(parsed.port) || undefined,
+          user: typeof parsed.user === 'string' ? parsed.user : undefined,
+          password: typeof parsed.password === 'string' ? parsed.password : undefined,
+          dbname: typeof parsed.dbname === 'string' ? parsed.dbname : undefined,
+          tls_mode:
+            parsed.tls_mode === 'auto' || parsed.tls_mode === 'require' || parsed.tls_mode === 'disable'
+              ? parsed.tls_mode
+              : undefined
+        };
+        await invoke<boolean>('migrate_legacy_db_config', { legacy });
+      }
+      localStorage.removeItem(LEGACY_LOCALSTORAGE_KEY);
+    } catch (e) {
+      console.warn('Nie udało się zmigrować starej konfiguracji bazy z localStorage:', e);
+      // Still remove invalid/unparseable entries so plaintext does not linger
+      try {
+        JSON.parse(raw);
+      } catch {
+        try {
+          localStorage.removeItem(LEGACY_LOCALSTORAGE_KEY);
+        } catch {}
+      }
     }
   }
 
@@ -139,23 +227,34 @@
       grafanaChartsInitialized = true;
     }
 
-    try {
-      const cached = localStorage.getItem('engine_db_config');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        dbConfig = { ...dbConfig, ...parsed };
-      }
-    } catch (e) {
-      console.warn('Błąd odczytu konfiguracji bazy z localStorage:', e);
-    }
+    const hydrateConfig = () =>
+      invoke<DbConfigPublic>('get_db_config')
+        .then((cfg) => {
+          if (cfg && !formDirty) {
+            dbConfig = {
+              host: cfg.host,
+              port: cfg.port,
+              user: cfg.user,
+              dbname: cfg.dbname,
+              tls_mode: cfg.tls_mode ?? 'auto',
+              password: ''
+            };
+            hasStoredPassword = Boolean(cfg.has_password);
+            clearStoredPassword = false;
+          }
+        })
+        .catch((e) => console.error('get_db_config error:', e));
 
-    invoke<DbConfig>('get_db_config')
-      .then((cfg) => {
-        if (cfg) {
-          dbConfig = cfg;
-        }
-      })
-      .catch((e) => console.error('get_db_config error:', e));
+    let hasLegacyLocalStorage = false;
+    try {
+      hasLegacyLocalStorage = Boolean(localStorage.getItem(LEGACY_LOCALSTORAGE_KEY));
+    } catch {}
+
+    if (hasLegacyLocalStorage) {
+      migrateLegacyLocalStorageIfPresent().then(hydrateConfig);
+    } else {
+      hydrateConfig();
+    }
 
     invoke<DbStatus>('get_db_status')
       .then((status) => {
@@ -240,7 +339,12 @@
   </div>
 
   {#if isConfigExpanded}
-    <form class="db-config-form" onsubmit={(e) => { e.preventDefault(); handleSaveDbConfig(); }}>
+    <form
+      class="db-config-form"
+      oninput={() => { formDirty = true; }}
+      onchange={() => { formDirty = true; }}
+      onsubmit={(e) => { e.preventDefault(); handleSaveDbConfig(); }}
+    >
       <div class="db-form-grid">
         <div class="db-input-group">
           <label for="db-host">Host</label>
@@ -295,7 +399,13 @@
               id="db-password"
               type={showPassword ? 'text' : 'password'}
               bind:value={dbConfig.password}
-              placeholder="Wprowadź hasło"
+              oninput={() => {
+                if (dbConfig.password.length > 0) clearStoredPassword = false;
+              }}
+              placeholder={hasStoredPassword && !clearStoredPassword
+                ? '•••••••• (w magazynie poświadczeń)'
+                : 'Wprowadź hasło'}
+              autocomplete="off"
             />
             <button
               type="button"
@@ -306,6 +416,37 @@
               {showPassword ? '👁' : '🔒'}
             </button>
           </div>
+          {#if hasStoredPassword}
+            <div class="password-hint-row">
+              <span class="password-hint">
+                {clearStoredPassword
+                  ? 'Hasło zostanie usunięte po zapisaniu'
+                  : 'Zapisane w systemowym magazynie poświadczeń'}
+              </span>
+              <button
+                type="button"
+                class="btn-clear-password"
+                onclick={() => {
+                  clearStoredPassword = !clearStoredPassword;
+                  if (clearStoredPassword) dbConfig.password = '';
+                }}
+              >
+                {clearStoredPassword ? 'Anuluj' : 'Usuń hasło'}
+              </button>
+            </div>
+          {/if}
+        </div>
+
+        <div class="db-input-group">
+          <label for="db-tls-mode">Szyfrowanie TLS</label>
+          <select id="db-tls-mode" bind:value={dbConfig.tls_mode}>
+            <option value="auto">Auto (TLS dla zdalnych)</option>
+            <option value="require">Wymagaj TLS (zawsze)</option>
+            <option value="disable" disabled={isRemoteHost}>Wyłączone (tylko localhost)</option>
+          </select>
+          {#if isRemoteHost}
+            <span class="tls-hint">Zdalny host — połączenie szyfrowane przez TLS</span>
+          {/if}
         </div>
       </div>
 
@@ -493,7 +634,8 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }
-  .db-input-group input {
+  .db-input-group input,
+  .db-input-group select {
     background-color: #09090b;
     border: 1px solid #3f3f46;
     border-radius: 6px;
@@ -505,8 +647,34 @@
     width: 100%;
     box-sizing: border-box;
   }
-  .db-input-group input:focus {
+  .db-input-group input:focus,
+  .db-input-group select:focus {
     border-color: #3b82f6;
+  }
+  .password-hint-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .password-hint,
+  .tls-hint {
+    font-size: 0.7rem;
+    color: #71717a;
+  }
+  .btn-clear-password {
+    background: transparent;
+    border: none;
+    color: #f87171;
+    font-size: 0.7rem;
+    cursor: pointer;
+    padding: 0;
+    text-decoration: underline;
+    flex-shrink: 0;
+  }
+  .btn-clear-password:hover {
+    color: #fca5a5;
   }
   .password-input-wrapper {
     position: relative;

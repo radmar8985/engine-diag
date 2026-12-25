@@ -11,3 +11,11 @@ vite.config.ts.timestamp-*
 test-results/
 playwright-report/
 blob-report/
+
+# Private signing keys (never commit)
+*.key
+*.pem
+*.p12
+*.pfx
+.tauri/
+~/.tauri/
